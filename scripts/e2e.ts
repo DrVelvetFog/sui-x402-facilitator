@@ -3,8 +3,9 @@
  *
  *   payer keypair signs a payment tx -> /verify -> /settle -> seller balance up
  *
- * plus the failure paths that matter: tampered signature, recipient mismatch,
- * underpayment, and double-settle idempotency (same digest back, no error).
+ * plus the failure paths that matter: tampered signature, transfer mismatch
+ * (wrong recipient / under- / overpayment), a missing ValidDuring expiration,
+ * and double-settle (duplicate_settlement with the original digest).
  *
  * Keypairs persist in .secrets/ (gitignored) so reruns reuse the funded payer.
  * Faucets SUI automatically when the payer is dry. ASSET=USDC needs Circle
@@ -17,7 +18,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SuiJsonRpcClient } from "@mysten/sui/jsonRpc";
+import { SuiGrpcClient } from "@mysten/sui/grpc";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction } from "@mysten/sui/transactions";
 import { getFaucetHost, requestSuiFromFaucetV2 } from "@mysten/sui/faucet";
@@ -58,22 +59,42 @@ async function post(route: string, body: unknown): Promise<any> {
   return r.json();
 }
 
-/** Build + sign a payment of `amount` `asset` from payer to `to`. */
-async function buildPayment(client: SuiJsonRpcClient, payer: Ed25519Keypair, to: string, amount: bigint, asset: string) {
+/** Build + sign a payment of `amount` `asset` from payer to `to`.
+ * Sets the ValidDuring expiration the scheme now requires (current epoch →
+ * next, no timestamps), the same way the SDK's own resolver builds it. */
+async function buildPayment(client: SuiGrpcClient, payer: Ed25519Keypair, to: string, amount: bigint, asset: string, opts: { expire?: boolean } = {}) {
   const tx = new Transaction();
   tx.setSender(payer.toSuiAddress());
+  if (opts.expire !== false) {
+    const [state, chainRes] = await Promise.all([
+      client.core.getCurrentSystemState(),
+      client.core.getChainIdentifier(),
+    ]);
+    const epoch = BigInt(state.systemState.epoch);
+    const chain = chainRes.chainIdentifier;
+    tx.setExpiration({
+      ValidDuring: {
+        minEpoch: String(epoch),
+        maxEpoch: String(epoch + 1n),
+        minTimestamp: null,
+        maxTimestamp: null,
+        chain,
+        nonce: Math.floor(Math.random() * 4294967296),
+      },
+    });
+  }
   if (asset === SUI) {
     const [coin] = tx.splitCoins(tx.gas, [amount]);
     tx.transferObjects([coin], to);
   } else {
-    const coins = await client.getCoins({ owner: payer.toSuiAddress(), coinType: asset });
-    const total = coins.data.reduce((s, c) => s + BigInt(c.balance), 0n);
+    const coins = await client.core.listCoins({ owner: payer.toSuiAddress(), coinType: asset });
+    const total = coins.objects.reduce((s, c: any) => s + BigInt(c.balance), 0n);
     if (total < amount) throw new Error(`payer has ${total} of ${asset}, needs ${amount} — fund via https://faucet.circle.com`);
-    const [first, ...rest] = coins.data;
+    const [first, ...rest] = coins.objects as any[];
     if (rest.length && BigInt(first.balance) < amount) {
-      tx.mergeCoins(tx.object(first.coinObjectId), rest.map((c) => tx.object(c.coinObjectId)));
+      tx.mergeCoins(tx.object(first.objectId), rest.map((c) => tx.object(c.objectId)));
     }
-    const [coin] = tx.splitCoins(tx.object(first.coinObjectId), [amount]);
+    const [coin] = tx.splitCoins(tx.object(first.objectId), [amount]);
     tx.transferObjects([coin], to);
   }
   const bytes = await tx.build({ client });
@@ -99,7 +120,7 @@ function requestBody(payload: { transaction: string; signature: string }, payTo:
 }
 
 async function main() {
-  const client = new SuiJsonRpcClient({ url: RPC, network: "testnet" });
+  const client = new SuiGrpcClient({ baseUrl: RPC, network: "testnet" });
   const payer = keypair("e2e-payer");
   const seller = keypair("e2e-seller");
   const payerAddr = payer.toSuiAddress();
@@ -108,7 +129,7 @@ async function main() {
 
   // gas (and SUI-asset funds) for the payer — faucet is best-effort: a few
   // hundredths of a SUI is plenty of gas, only a truly dry wallet is fatal
-  const balance = BigInt((await client.getBalance({ owner: payerAddr })).totalBalance);
+  const balance = BigInt((await client.core.getBalance({ owner: payerAddr })).balance.balance);
   if (balance < 50_000_000n) {
     console.log("fauceting payer…");
     try {
@@ -137,27 +158,40 @@ async function main() {
 
   const stranger = new Ed25519Keypair().toSuiAddress();
   const vr = await post("/verify", requestBody(payload, stranger));
-  check("recipient mismatch rejected", vr.isValid === false && String(vr.invalidReason).includes("recipient"), vr.invalidReason);
+  check("wrong recipient rejected as transfer mismatch",
+    vr.isValid === false && vr.invalidReason === "invalid_exact_sui_payload_transfer_mismatch", vr.invalidReason);
 
   const vu = await post("/verify", requestBody(payload, sellerAddr, AMOUNT * 2n));
-  check("underpayment rejected", vu.isValid === false, vu.invalidReason);
+  check("underpayment rejected as transfer mismatch",
+    vu.isValid === false && vu.invalidReason === "invalid_exact_sui_payload_transfer_mismatch", vu.invalidReason);
+
+  const vo = await post("/verify", requestBody(payload, sellerAddr, AMOUNT / 2n));
+  check("overpayment rejected as transfer mismatch (exact means exact)",
+    vo.isValid === false && vo.invalidReason === "invalid_exact_sui_payload_transfer_mismatch", vo.invalidReason);
+
+  const unexpired = await buildPayment(client, payer, sellerAddr, AMOUNT, ASSET, { expire: false });
+  const ve = await post("/verify", requestBody(unexpired, sellerAddr));
+  check("missing ValidDuring expiration rejected",
+    ve.isValid === false && ve.invalidReason === "invalid_exact_sui_payload_invalid_expiration", ve.invalidReason);
 
   console.log("— /settle");
   const settleBody = requestBody(payload, sellerAddr);
   fs.writeFileSync(path.join(secretsDir, "last-settle-body.json"), JSON.stringify(settleBody, null, 2));
-  const before = BigInt((await client.getBalance({ owner: sellerAddr, coinType: ASSET })).totalBalance);
+  const before = BigInt((await client.core.getBalance({ owner: sellerAddr, coinType: ASSET })).balance.balance);
   const s = await post("/settle", settleBody);
   check("success", s.success === true, JSON.stringify(s));
   check("digest returned", typeof s.transaction === "string" && s.transaction.length > 0, s.transaction);
   check("amount settled", s.amount === AMOUNT.toString(), s.amount);
 
   await client.waitForTransaction({ digest: s.transaction });
-  const after = BigInt((await client.getBalance({ owner: sellerAddr, coinType: ASSET })).totalBalance);
+  const after = BigInt((await client.core.getBalance({ owner: sellerAddr, coinType: ASSET })).balance.balance);
   check("seller balance up by amount", after - before === AMOUNT, `${before} -> ${after}`);
 
-  console.log("— /settle idempotency");
+  console.log("— /settle duplicate");
   const s2 = await post("/settle", requestBody(payload, sellerAddr));
-  check("second settle returns same digest", s2.success === true && s2.transaction === s.transaction, s2.transaction);
+  check("second settle returns duplicate_settlement with the digest",
+    s2.success === false && s2.errorReason === "duplicate_settlement" && s2.transaction === s.transaction,
+    `${s2.errorReason} ${s2.transaction}`);
 
   console.log("— /verify after settlement (coins consumed)");
   const vAfter = await post("/verify", requestBody(payload, sellerAddr));

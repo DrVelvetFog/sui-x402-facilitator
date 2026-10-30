@@ -50,21 +50,29 @@ export interface SettleResponse {
 }
 
 /**
- * Spec §9 standard error codes, plus Sui-scheme analogues of the
- * `invalid_exact_evm_payload_*` family (same naming convention; the Sui
- * scheme spec defines no codes of its own — documented in the README).
+ * Reason codes from the Sui exact scheme's appendix table
+ * (scheme_exact_sui.md as rebased in x402-foundation/x402#3081, fetched
+ * 2026-10-30). The scheme now defines its own `invalid_exact_sui_payload_*`
+ * family; the earlier analogues this service invented are gone.
  */
 export const ERR = {
-  insufficientFunds: "insufficient_funds",
+  invalidVersion: "invalid_x402_version",
+  unsupportedScheme: "unsupported_scheme",
+  networkMismatch: "network_mismatch",
   invalidNetwork: "invalid_network",
   invalidPayload: "invalid_payload",
   invalidRequirements: "invalid_payment_requirements",
-  unsupportedScheme: "unsupported_scheme",
-  invalidVersion: "invalid_x402_version",
-  invalidTxState: "invalid_transaction_state",
-  unexpectedVerify: "unexpected_verify_error",
+  txUndecodable: "invalid_exact_sui_payload_transaction_could_not_be_decoded",
+  missingSender: "invalid_exact_sui_payload_missing_sender",
+  suiSignature: "invalid_exact_sui_payload_invalid_signature",
+  missingNonce: "invalid_exact_sui_payload_missing_nonce",
+  invalidExpiration: "invalid_exact_sui_payload_invalid_expiration",
+  alreadyExecuted: "invalid_exact_sui_payload_already_executed",
+  simulationFailed: "invalid_exact_sui_payload_simulation_failed",
+  transferMismatch: "invalid_exact_sui_payload_transfer_mismatch",
+  verificationError: "invalid_exact_sui_payload_verification_error",
+  duplicateSettlement: "duplicate_settlement",
+  transactionFailed: "transaction_failed",
+  settlementMismatch: "settlement_effects_mismatch",
   unexpectedSettle: "unexpected_settle_error",
-  suiSignature: "invalid_exact_sui_payload_signature",
-  suiRecipient: "invalid_exact_sui_payload_recipient_mismatch",
-  suiValue: "invalid_exact_sui_payload_value_mismatch",
 } as const;

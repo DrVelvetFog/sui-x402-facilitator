@@ -153,6 +153,16 @@ export class FailoverRpc {
     } as unknown as SuiTransactionBlockResponse;
   }
 
+  /** Current epoch, for the settle-time expiration window (scheme spec,
+   * settlement step 2). A failure THROWS so settle fails closed. */
+  async getCurrentEpoch(): Promise<bigint> {
+    const r: any = await this.run((c) =>
+      (c as any).ledgerService.getEpoch({ readMask: { paths: ["epoch"] } }));
+    const e = r?.response?.epoch?.epoch;
+    if (e === null || e === undefined) throw new Error("epoch missing from getEpoch response");
+    return BigInt(e);
+  }
+
   /** waitForTransaction has its own poll semantics — the gRPC client's native
    * wait shares the base CoreClient poll, so patience matches the old transport. */
   async waitForTransaction(input: { digest: string; timeout?: number }): Promise<SuiTransactionBlockResponse> {

@@ -54,11 +54,11 @@ function receivedBy(balanceChanges: any[], payTo: string, asset: string): bigint
 function executedResult(r: any, req: PaymentRequirements, networkId: string): SettleResponse {
   const payer = r.transaction?.data?.sender;
   if (r.effects?.status?.status !== "success") {
-    return { success: false, errorReason: ERR.invalidTxState, ...(payer ? { payer } : {}), transaction: r.digest, network: networkId };
+    return { success: false, errorReason: ERR.transactionFailed, ...(payer ? { payer } : {}), transaction: r.digest, network: networkId };
   }
   const received = receivedBy(r.balanceChanges ?? [], req.payTo, req.asset);
-  if (received === null || received < BigInt(req.amount)) {
-    return { success: false, errorReason: ERR.suiValue, ...(payer ? { payer } : {}), transaction: r.digest, network: networkId };
+  if (received === null || received !== BigInt(req.amount)) {
+    return { success: false, errorReason: ERR.settlementMismatch, ...(payer ? { payer } : {}), transaction: r.digest, network: networkId };
   }
   return { success: true, payer, transaction: r.digest, network: networkId, amount: received.toString() };
 }
@@ -77,8 +77,10 @@ function checkStructure(body: VerifySettleRequest): { req: PaymentRequirements; 
   }
   // The payload's `accepted` must be the requirements we're asked to enforce —
   // a mismatch means the client agreed to different terms than the server sent us.
+  // A differing network gets its own code (verification step 1).
   const acc = paymentPayload.accepted;
-  if (!acc || acc.scheme !== req.scheme || acc.network !== req.network ||
+  if (acc && acc.network !== req.network) throw new Invalid(ERR.networkMismatch);
+  if (!acc || acc.scheme !== req.scheme ||
       acc.amount !== req.amount || normalizeStructTag(acc.asset) !== normalizeStructTag(req.asset) ||
       normalizeSuiAddress(acc.payTo) !== normalizeSuiAddress(req.payTo)) {
     throw new Invalid(ERR.invalidRequirements);
@@ -89,73 +91,123 @@ function checkStructure(body: VerifySettleRequest): { req: PaymentRequirements; 
     throw new Invalid(ERR.invalidPayload);
   }
   let txBytes: Uint8Array;
-  try { txBytes = fromBase64(transaction); } catch { throw new Invalid(ERR.invalidPayload); }
+  try { txBytes = fromBase64(transaction); } catch { throw new Invalid(ERR.txUndecodable); }
   return { req, net, txBytes, signature };
 }
 
+/** Offline expiration check (verification step 4): variant, epochs, span —
+ * never timestamps, which only simulation judges. Returns the epoch window
+ * for settle's step-2 recheck. */
+function checkExpiration(data: any, sender: string): { minEpoch: bigint; maxEpoch: bigint } {
+  const exp = data.expiration;
+  const kind = exp?.$kind;
+  if (kind !== "ValidDuring" && kind !== "Validity") {
+    throw new Invalid(ERR.invalidExpiration, sender, `expiration is ${kind ?? "unset"}, need ValidDuring or Validity`);
+  }
+  const e = kind === "ValidDuring" ? exp.ValidDuring : exp.Validity;
+  if (e?.minEpoch === null || e?.minEpoch === undefined || e?.maxEpoch === null || e?.maxEpoch === undefined) {
+    throw new Invalid(ERR.invalidExpiration, sender, "both minEpoch and maxEpoch must be set");
+  }
+  const minEpoch = BigInt(e.minEpoch), maxEpoch = BigInt(e.maxEpoch);
+  if (maxEpoch < minEpoch || maxEpoch - minEpoch > 1n) {
+    throw new Invalid(ERR.invalidExpiration, sender, `epoch span ${minEpoch}..${maxEpoch} exceeds one`);
+  }
+  return { minEpoch, maxEpoch };
+}
+
 /**
- * Full verification per the scheme spec: structure → signature over the tx
- * bytes → dry-run (catches expired/already-executed/consumed-coin txs: stale
- * object versions fail the simulation) → payTo receives ≥ amount of asset.
- * Returns the payer and the simulated received amount.
+ * Full verification per the scheme spec (#3081 rebase), steps in spec order:
+ * envelope → decode → sender → signature → nonce → expiration → not already
+ * executed → dry-run unchanged → effects credit payTo with EXACTLY `amount`.
+ * Returns the payer and the epoch window for settle's recheck.
  */
-async function verifyCore(body: VerifySettleRequest, opts: { skipExecutedCheck?: boolean } = {}): Promise<{ payer: string; received: bigint; net: NetworkConfig; txBytes: Uint8Array; signature: string; req: PaymentRequirements }> {
+async function verifyCore(body: VerifySettleRequest, opts: { skipExecutedCheck?: boolean } = {}): Promise<{ payer: string; received: bigint; net: NetworkConfig; txBytes: Uint8Array; signature: string; req: PaymentRequirements; minEpoch: bigint; maxEpoch: bigint }> {
   const { req, net, txBytes, signature } = checkStructure(body);
+
+  let data: any;
+  try {
+    data = TransactionDataBuilder.fromBytes(txBytes);
+  } catch {
+    throw new Invalid(ERR.txUndecodable);
+  }
+  const sender: string | null = data.sender;
+  if (!sender) throw new Invalid(ERR.missingSender);
+  const payer = normalizeSuiAddress(sender);
 
   // Sponsored transactions (gas owned by someone other than the sender) need
   // the sponsor's signature too, and settle broadcasts only the payer's. Such a
   // payment would verify and then fail to settle, so refuse it here.
-  let sender: string | null, gasOwner: string | null;
+  const gasOwner: string | null = data.gasData?.owner;
+  if (gasOwner && normalizeSuiAddress(gasOwner) !== payer) {
+    throw new Invalid(ERR.invalidPayload, payer, "sponsored transactions are not supported");
+  }
+
+  // Step 2: the signature must be the payer's, over exactly these bytes.
   try {
-    const data = TransactionDataBuilder.fromBytes(txBytes);
-    sender = data.sender;
-    gasOwner = data.gasData.owner;
-  } catch {
-    throw new Invalid(ERR.invalidPayload);
+    const pk = await verifyTransactionSignature(txBytes, signature, { address: payer });
+    if (normalizeSuiAddress(pk.toSuiAddress()) !== payer) throw new Error("signer != sender");
+  } catch (e: any) {
+    throw new Invalid(ERR.suiSignature, payer, `signature: ${e?.message ?? e}`);
   }
-  if (sender && gasOwner && normalizeSuiAddress(gasOwner) !== normalizeSuiAddress(sender)) {
-    throw new Invalid(ERR.invalidPayload, sender, "sponsored transactions are not supported");
+
+  // Step 3: a declared server nonce must appear as a Pure input holding
+  // exactly the decoded bytes.
+  const nonce = req.extra?.nonce;
+  if (nonce !== undefined) {
+    let nb: Uint8Array;
+    try {
+      if (typeof nonce !== "string") throw new Error("not a string");
+      nb = fromBase64(nonce);
+    } catch {
+      throw new Invalid(ERR.missingNonce, payer, "extra.nonce is not valid Base64");
+    }
+    const inputs: any[] = data.inputs ?? [];
+    const match = inputs.some((inp) => {
+      if (inp?.$kind !== "Pure" || typeof inp.Pure?.bytes !== "string") return false;
+      try {
+        const b = fromBase64(inp.Pure.bytes);
+        return b.length === nb.length && b.every((v: number, i: number) => v === nb[i]);
+      } catch { return false; }
+    });
+    if (!match) throw new Invalid(ERR.missingNonce, payer, "no Pure input equals extra.nonce");
   }
+
+  // Step 4: expiration — variant, epochs, span.
+  const { minEpoch, maxEpoch } = checkExpiration(data, payer);
 
   const client = rpc(net);
 
-  // Scheme spec step 3 ("not already executed"): dry-run alone can't catch
-  // this — the fullnode simulates against LATEST object versions, so a spent
-  // payment still simulates cleanly. The tx digest is deterministic from the
-  // bytes; if the chain already knows it, this payment is used up.
+  // Step 6 ("not already executed"): dry-run alone can't catch this — the
+  // fullnode simulates against LATEST object versions, so a spent
+  // address-balance payment still simulates cleanly. The tx digest is
+  // deterministic from the bytes; if the chain already knows it, this payment
+  // is used up.
   if (!opts.skipExecutedCheck) {
     const digest = TransactionDataBuilder.getDigestFromBytes(txBytes);
     // null = never committed (gRPC NOT_FOUND); a transport error THROWS and
     // fails verify closed — we must not pass a payment we couldn't check.
     const known = await client.getTransactionBlock({ digest });
-    if (known) throw new Invalid(ERR.invalidTxState, undefined, `already executed: ${digest}`);
+    if (known) throw new Invalid(ERR.alreadyExecuted, payer, `already executed: ${digest}`);
   }
 
-  // One RPC does the heavy lifting: sender, execution status, balance changes.
+  // Step 7: simulate the signed bytes unchanged.
   let dry: any;
   try {
     dry = await client.dryRunTransactionBlock({ transactionBlock: txBytes });
   } catch (e: any) {
-    throw new Invalid(ERR.invalidTxState, undefined, `dry run failed: ${e?.message ?? e}`);
+    throw new Invalid(ERR.simulationFailed, payer, `dry run failed: ${e?.message ?? e}`);
   }
-  const payer: string = dry.input?.sender;
   if (dry.effects?.status?.status !== "success") {
-    throw new Invalid(ERR.invalidTxState, payer, `simulation: ${dry.effects?.status?.error ?? dry.executionErrorSource ?? "failed"}`);
+    throw new Invalid(ERR.simulationFailed, payer, `simulation: ${dry.effects?.status?.error ?? dry.executionErrorSource ?? "failed"}`);
   }
 
-  // The signature must be the payer's, over exactly these bytes. (Execution
-  // would also reject a bad signature, but verify must fail closed pre-settle.)
-  try {
-    const pk = await verifyTransactionSignature(txBytes, signature, { address: payer });
-    if (normalizeSuiAddress(pk.toSuiAddress()) !== normalizeSuiAddress(payer)) throw new Error("signer != sender");
-  } catch (e: any) {
-    throw new Invalid(ERR.suiSignature, payer, `signature: ${e?.message ?? e}`);
-  }
-
+  // Step 8: effects — payTo must receive EXACTLY `amount` of `asset`
+  // (overpayment is a mismatch, not a margin).
   const received = receivedBy(dry.balanceChanges, req.payTo, req.asset);
-  if (received === null) throw new Invalid(ERR.suiRecipient, payer);
-  if (received < BigInt(req.amount)) throw new Invalid(ERR.insufficientFunds, payer);
-  return { payer, received, net, txBytes, signature, req };
+  if (received === null || received !== BigInt(req.amount)) {
+    throw new Invalid(ERR.transferMismatch, payer, `payTo credited ${received ?? "nothing"}, require exactly ${req.amount}`);
+  }
+  return { payer, received, net, txBytes, signature, req, minEpoch, maxEpoch };
 }
 
 export async function verify(body: VerifySettleRequest): Promise<VerifyResponse> {
@@ -168,18 +220,20 @@ export async function verify(body: VerifySettleRequest): Promise<VerifyResponse>
       return { isValid: false, invalidReason: e.reason, ...(e.payer ? { payer: e.payer } : {}) };
     }
     console.error("verify error:", e);
-    return { isValid: false, invalidReason: ERR.unexpectedVerify };
+    return { isValid: false, invalidReason: ERR.verificationError };
   }
 }
 
-// Idempotency: same transaction bytes ⇒ same Sui digest ⇒ same settlement.
-// The promise goes in the cache before the broadcast so a concurrent settle
-// of the same payment awaits the first one instead of double-broadcasting
+// The settlement claim (scheme spec, settlement step 3): the entry goes in
+// before the broadcast, so a concurrent settle of the same payment sees the
+// claim and returns `duplicate_settlement` instead of double-broadcasting
 // (the second broadcast would fail on consumed coins anyway — Sui's digest
-// uniqueness is the real replay protection; this cache just makes retries
-// return the original result instead of an error).
+// uniqueness is the real replay protection). A resolved success stays
+// claimed — the spec reads a repeat of an already-successful settle as
+// `duplicate_settlement` too — while non-final failures release the claim.
 const SETTLE_CACHE_MAX = 10_000;
-const settled = new Map<string, Promise<SettleResponse>>();
+interface Claim { done: boolean; promise: Promise<SettleResponse> }
+const settled = new Map<string, Claim>();
 
 export async function settle(body: VerifySettleRequest): Promise<SettleResponse> {
   const network = body?.paymentRequirements?.network ?? "";
@@ -204,10 +258,24 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
     ].join("|");
   } catch { /* run() returns the structural error */ }
   const hit = key === undefined ? undefined : settled.get(key);
-  if (hit) return hit;
+  if (hit) {
+    // In flight, or already settled successfully: `duplicate_settlement`
+    // (spec settlement step 3), with the digest so the seller can reconcile.
+    if (!hit.done) {
+      return { success: false, errorReason: ERR.duplicateSettlement, transaction: key!.split("|")[0], network };
+    }
+    const prev = await hit.promise;
+    if (prev.success) {
+      return { success: false, errorReason: ERR.duplicateSettlement, ...(prev.payer ? { payer: prev.payer } : {}), transaction: prev.transaction, network };
+    }
+    return prev;
+  }
 
   // Set once the tx is broadcast, so a later failure can still report it.
   let broadcastDigest = "";
+  // Set when a broadcast's outcome could not be determined even by digest
+  // lookup — the one failure whose claim must be released (spec failure path).
+  let outcomeUnknown = false;
   const run = (async (): Promise<SettleResponse> => {
     try {
       const { req, net, txBytes } = checkStructure(body);
@@ -222,12 +290,27 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
       // risking a double broadcast.
       const prior = await client.getTransactionBlock({ digest });
       if (prior) {
-        console.log(`settle: ${digest} already on-chain — returning prior result`);
-        return executedResult(prior, req, net.id);
+        console.log(`settle: ${digest} already on-chain`);
+        const res = executedResult(prior, req, net.id);
+        // Already settled successfully = duplicate_settlement (spec step 3);
+        // an on-chain failure reports as what it is.
+        if (res.success) {
+          return { success: false, errorReason: ERR.duplicateSettlement, ...(res.payer ? { payer: res.payer } : {}), transaction: res.transaction, network: net.id };
+        }
+        return res;
       }
 
       // Re-verify immediately before broadcast — the verify→settle gap.
-      const { payer, signature } = await verifyCore(body, { skipExecutedCheck: true });
+      const { payer, signature, minEpoch, maxEpoch } = await verifyCore(body, { skipExecutedCheck: true });
+
+      // Settlement step 2: the current epoch must be inside the window — a
+      // fullnode returns the cached result of an executed tx without
+      // rechecking expiration, so without this a claim would live forever.
+      const epoch = await client.getCurrentEpoch();
+      if (epoch < minEpoch || epoch > maxEpoch) {
+        throw new Invalid(ERR.invalidExpiration, payer, `current epoch ${epoch} outside ${minEpoch}..${maxEpoch}`);
+      }
+
       const r = await client.executeTransactionBlock({
         transactionBlock: txBytes,
         signature,
@@ -236,13 +319,14 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
       await client.waitForTransaction({ digest: r.digest, timeout: req.maxTimeoutSeconds > 0 ? req.maxTimeoutSeconds * 1000 : 60_000 });
       if (r.effects?.status?.status !== "success") {
         console.log(`settle failed on-chain ${r.digest}: ${r.effects?.status?.error}`);
-        return { success: false, errorReason: ERR.invalidTxState, payer, transaction: r.digest, network: net.id };
+        return { success: false, errorReason: ERR.transactionFailed, payer, transaction: r.digest, network: net.id };
       }
-      // Execution truth beats simulation: re-assert what payTo actually got.
+      // Execution truth beats simulation: re-assert what payTo actually got,
+      // and require EXACTLY the amount (settlement_effects_mismatch).
       const received = receivedBy(r.balanceChanges ?? [], req.payTo, req.asset);
-      if (received === null || received < BigInt(req.amount)) {
-        console.error(`settle ${r.digest}: executed but payTo received ${received ?? "nothing"} < ${req.amount}`);
-        return { success: false, errorReason: ERR.suiValue, payer, transaction: r.digest, network: net.id };
+      if (received === null || received !== BigInt(req.amount)) {
+        console.error(`settle ${r.digest}: executed but payTo received ${received ?? "nothing"}, require exactly ${req.amount}`);
+        return { success: false, errorReason: ERR.settlementMismatch, payer, transaction: r.digest, network: net.id };
       }
       console.log(`settled ${r.digest}: ${payer.slice(0, 10)}… paid ${received} ${req.asset.split("::").pop()} on ${net.id}`);
       return { success: true, payer, transaction: r.digest, network: net.id, amount: received.toString() };
@@ -252,24 +336,36 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
         return { success: false, errorReason: e.reason, ...(e.payer ? { payer: e.payer } : {}), transaction: "", network };
       }
       console.error("settle error:", e);
-      // After a broadcast the payment may have landed: return its digest so the
-      // seller can reconcile instead of reading the request as unpaid.
-      return { success: false, errorReason: ERR.unexpectedSettle, transaction: broadcastDigest, network };
+      if (broadcastDigest) {
+        // Broadcast went out but the outcome is unknown: look the tx up and
+        // report what actually happened (spec settlement, failure path).
+        try {
+          const found = await rpc(networkById(network)!).getTransactionBlock({ digest: broadcastDigest });
+          if (found) return executedResult(found, body.paymentRequirements, network);
+        } catch { /* fall through to transaction_failed */ }
+        // Lookup failed too: transaction_failed with the digest, and the
+        // claim is released below so a retry can rebuild from chain.
+        outcomeUnknown = true;
+        return { success: false, errorReason: ERR.transactionFailed, transaction: broadcastDigest, network };
+      }
+      return { success: false, errorReason: ERR.unexpectedSettle, transaction: "", network };
     }
   })();
 
   if (key === undefined) return run;
-  settled.set(key, run);
+  const claim: Claim = { done: false, promise: run };
+  settled.set(key, claim);
   if (settled.size > SETTLE_CACHE_MAX) {
     const oldest = settled.keys().next().value;
-    if (oldest !== undefined) settled.delete(oldest);
+    if (oldest !== undefined && oldest !== key) settled.delete(oldest);
   }
   const result = await run;
+  claim.done = true;
   // A rejection that never broadcast isn't a settlement — let the client fix
-  // the payment and retry with the same bytes (e.g. after topping up gas). An
-  // unexpected error isn't final either: a retry takes the durable path and
-  // rebuilds the outcome from chain.
-  if (!result.success && (result.transaction === "" || result.errorReason === ERR.unexpectedSettle)) {
+  // the payment and retry with the same bytes (e.g. after topping up gas).
+  // An unknown outcome isn't final either: releasing the claim lets a retry
+  // rebuild the result from chain (the durable getTransactionBlock path).
+  if (!result.success && (result.transaction === "" || outcomeUnknown)) {
     settled.delete(key);
   }
   return result;
@@ -284,8 +380,9 @@ export function supported() {
       extra: { usdc: n.usdc, decimals: 6 },
     })),
     extensions: [],
-    // No signers: the facilitator never co-signs (no gas-station sponsorship
-    // yet) and holds no keys.
+    // No signers and no `extra.feePayer` advertised: the facilitator never
+    // co-signs (no gas sponsorship) and holds no keys. Default-asset rows
+    // live upstream in @x402/sui's defaultAssets table, not here.
     signers: { "sui:*": [] },
   };
 }
