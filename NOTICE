@@ -3,3 +3,12 @@ Copyright 2026 UIG Studios LLC
 
 A live x402 facilitator settling on Sui. Implements the x402 v2
 facilitator API for the Sui `exact` scheme (x402-foundation/x402).
+
+Third-party files
+-----------------
+
+conformance/x402_settlement_v0_sui_gasless/ contains four files copied
+verbatim from Vaara (https://github.com/vaaraio/vaara), Copyright 2026
+Henri Sirkkavaara, licensed under AGPL-3.0-or-later and not under this
+repository's Apache-2.0 licence. See that directory's NOTICE and
+LICENSE-AGPL-3.0 for the file list and licence text.

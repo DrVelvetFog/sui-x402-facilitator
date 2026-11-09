@@ -44,6 +44,11 @@ phases — **step0** = verify (digest recomputed from the signed bytes, pre-broa
 
 - The checker `_check_independent.py` is **byte-identical** to the pinned Vaara v1.1.1
   checker (git-blob `0669786…`) — unmodified, not asserted.
+- **Licence:** `_check_independent.py`, `expected.json` and the two `generic/*/settlement.json`
+  records are copied verbatim from [Vaara](https://github.com/vaaraio/vaara)
+  (`tests/vectors/x402_settlement_v0/`), Copyright 2026 Henri Sirkkavaara, and stay under
+  **AGPL-3.0-or-later** (see [`LICENSE-AGPL-3.0`](LICENSE-AGPL-3.0) and [`NOTICE`](NOTICE)).
+  They are not covered by this repository's Apache-2.0 licence. Everything else here is Apache-2.0.
 - The txDigest, amounts, and timestamp are **real** (independently verifiable on testnet).
 - The ES256 issuer key is a **fresh throwaway demo key** generated for this fixture. Per
   #2666's non-goals, the vector proves the receipt **shape + binding**, NOT a live

@@ -1,0 +1,28 @@
+Third-party files in this directory
+===================================
+
+The following files are copied verbatim, unmodified, from Vaara
+(https://github.com/vaaraio/vaara), directory
+tests/vectors/x402_settlement_v0/:
+
+  _check_independent.py
+  expected.json
+  generic/step0/settlement.json
+  generic/step1/settlement.json
+
+_check_independent.py was first published in Vaara commit
+cbcfa5dc543f0d2f58fc8eae7806f6f53f6403b0. All four files are
+byte-identical to the Vaara v1.1.1 tag (commit
+719827ce35544ee7d702c1402613d28d0e5a2552).
+
+Copyright 2026 Henri Sirkkavaara.
+
+These files are licensed under the GNU Affero General Public License,
+version 3 or later (AGPL-3.0-or-later). A copy of that licence is in
+LICENSE-AGPL-3.0 in this directory. They are NOT covered by this
+repository's Apache-2.0 licence, and nothing here grants them to you
+under any other terms.
+
+All other files in this directory (README.md, NOTICE, keys/,
+generic/*/receipt.json, and sui/) were written for this repository and
+are licensed under Apache-2.0 with the rest of the repository.
