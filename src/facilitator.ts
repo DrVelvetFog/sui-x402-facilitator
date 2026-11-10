@@ -235,6 +235,27 @@ const SETTLE_CACHE_MAX = 10_000;
 interface Claim { done: boolean; promise: Promise<SettleResponse> }
 const settled = new Map<string, Claim>();
 
+// Payments this facilitator answered with settlement_pending, by settle key.
+// The resource server retries such a settle once (x402 #3214); if the tx has
+// landed by then, that one retry must get the success back, not
+// duplicate_settlement. Consumed on the first retry; expires like core's
+// in-memory PendingSettlementStore (5 minutes).
+const PENDING_TTL_MS = 5 * 60_000;
+const pendingSettles = new Map<string, number>();
+function takePending(key: string): boolean {
+  const at = pendingSettles.get(key);
+  if (at === undefined) return false;
+  pendingSettles.delete(key);
+  return Date.now() - at <= PENDING_TTL_MS;
+}
+function markPending(key: string): void {
+  pendingSettles.set(key, Date.now());
+  if (pendingSettles.size > SETTLE_CACHE_MAX) {
+    const oldest = pendingSettles.keys().next().value;
+    if (oldest !== undefined && oldest !== key) pendingSettles.delete(oldest);
+  }
+}
+
 export async function settle(body: VerifySettleRequest): Promise<SettleResponse> {
   const network = body?.paymentRequirements?.network ?? "";
   const rawTx = body?.paymentPayload?.payload?.transaction;
@@ -271,12 +292,15 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
     return prev;
   }
 
-  // Set once the tx is broadcast, so a later failure can still report it.
+  // Set once the node acknowledges the broadcast, so a later failure can
+  // still report it (and its payer).
   let broadcastDigest = "";
+  let broadcastPayer = "";
   // Set when a broadcast's outcome could not be determined even by digest
   // lookup — the one failure whose claim must be released (spec failure path).
   let outcomeUnknown = false;
   const run = (async (): Promise<SettleResponse> => {
+    const retryOfPending = key !== undefined && takePending(key);
     try {
       const { req, net, txBytes } = checkStructure(body);
       const client = rpc(net);
@@ -292,9 +316,11 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
       if (prior) {
         console.log(`settle: ${digest} already on-chain`);
         const res = executedResult(prior, req, net.id);
-        // Already settled successfully = duplicate_settlement (spec step 3);
-        // an on-chain failure reports as what it is.
-        if (res.success) {
+        // Already settled successfully = duplicate_settlement (spec step 3),
+        // except for the one retry of a settle we answered settlement_pending:
+        // that retry reconciles to the real outcome. An on-chain failure
+        // reports as what it is.
+        if (res.success && !retryOfPending) {
           return { success: false, errorReason: ERR.duplicateSettlement, ...(res.payer ? { payer: res.payer } : {}), transaction: res.transaction, network: net.id };
         }
         return res;
@@ -316,6 +342,7 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
         signature,
       });
       broadcastDigest = r.digest;
+      broadcastPayer = payer;
       await client.waitForTransaction({ digest: r.digest, timeout: req.maxTimeoutSeconds > 0 ? req.maxTimeoutSeconds * 1000 : 60_000 });
       if (r.effects?.status?.status !== "success") {
         console.log(`settle failed on-chain ${r.digest}: ${r.effects?.status?.error}`);
@@ -342,11 +369,15 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
         try {
           const found = await rpc(networkById(network)!).getTransactionBlock({ digest: broadcastDigest });
           if (found) return executedResult(found, body.paymentRequirements, network);
-        } catch { /* fall through to transaction_failed */ }
-        // Lookup failed too: transaction_failed with the digest, and the
-        // claim is released below so a retry can rebuild from chain.
+        } catch { /* fall through to settlement_pending */ }
+        // Lookup failed too. The node acknowledged the submission, so report
+        // settlement_pending with the digest: the x402 resource server then
+        // retries settle once with the same signed bytes (#3214), matching
+        // @x402/sui (#3082) and the EVM/SVM mechanisms. The claim is released
+        // below so that retry rebuilds the outcome from chain.
         outcomeUnknown = true;
-        return { success: false, errorReason: ERR.transactionFailed, transaction: broadcastDigest, network };
+        if (key !== undefined) markPending(key);
+        return { success: false, errorReason: ERR.settlementPending, ...(broadcastPayer ? { payer: broadcastPayer } : {}), transaction: broadcastDigest, network };
       }
       return { success: false, errorReason: ERR.unexpectedSettle, transaction: "", network };
     }

@@ -73,6 +73,7 @@ export const ERR = {
   verificationError: "invalid_exact_sui_payload_verification_error",
   duplicateSettlement: "duplicate_settlement",
   transactionFailed: "transaction_failed",
+  settlementPending: "settlement_pending",
   settlementMismatch: "settlement_effects_mismatch",
   unexpectedSettle: "unexpected_settle_error",
 } as const;
