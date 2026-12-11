@@ -8,6 +8,7 @@
  *   3. a further settle of the same payment -> duplicate_settlement
  *   4. control: an already-landed payment never answered pending -> duplicate_settlement
  *   5. retry while the tx still hasn't landed -> re-broadcasts the same bytes, success
+ *   6. bytes that aren't a Sui transaction -> refused without an RPC lookup
  *
  *   npx tsx scripts/settle-pending-check.ts
  */
@@ -50,9 +51,10 @@ const credit = [{ owner: { AddressOwner: PAY_TO }, coinType: SUI, amount: AMOUNT
 const landed = (digest: string) => ({ digest, transaction: { data: { sender: payer.toSuiAddress() } }, effects: { status: { status: "success" } }, balanceChanges: credit });
 
 // Mocked chain state, driven per scenario.
-const chain = { onChain: new Set<string>(), lookupThrows: false, waitThrows: false, executes: 0 };
+const chain = { onChain: new Set<string>(), lookupThrows: false, waitThrows: false, executes: 0, lookups: 0 };
 const P = FailoverRpc.prototype as any;
 P.getTransactionBlock = async ({ digest }: { digest: string }) => {
+  chain.lookups++;
   if (chain.lookupThrows) throw new Error("lookup unavailable");
   return chain.onChain.has(digest) ? landed(digest) : null;
 };
@@ -109,6 +111,14 @@ const r5b = await settle(c.body);
 const r5c = await settle(c.body);
 check("retry before landing -> settles", r5a.errorReason === "settlement_pending" && r5b.success === true && r5b.transaction === c.digest, { r5a, r5b });
 check("then duplicate_settlement", r5c.success === false && r5c.errorReason === "duplicate_settlement", r5c);
+
+// 6: base64 that isn't a Sui transaction is refused before any RPC call.
+const d = await payment(4);
+d.body.paymentPayload.payload.transaction = toBase64(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]));
+const lookupsBefore = chain.lookups;
+const r6 = await settle(d.body);
+check("undecodable bytes -> could_not_be_decoded, no RPC lookup",
+  r6.success === false && r6.errorReason === "invalid_exact_sui_payload_transaction_could_not_be_decoded" && chain.lookups === lookupsBefore, { r6, lookups: chain.lookups - lookupsBefore });
 
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

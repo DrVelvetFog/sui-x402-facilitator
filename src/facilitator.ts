@@ -305,6 +305,11 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
       const { req, net, txBytes } = checkStructure(body);
       const client = rpc(net);
 
+      // Decode before touching the RPC, so a body that isn't a Sui transaction
+      // is refused without costing a digest lookup. Anything already on-chain
+      // decodes, so the idempotent retry below is unaffected.
+      try { TransactionDataBuilder.fromBytes(txBytes); } catch { throw new Invalid(ERR.txUndecodable); }
+
       // Durable idempotency: a settle retry after a restart (cache gone) finds
       // the payment already on-chain and gets the original outcome back
       // instead of an error — reconstructed from execution truth.
