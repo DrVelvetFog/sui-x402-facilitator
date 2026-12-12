@@ -146,6 +146,13 @@ an honest node returns the same protocol answer everywhere. Defaults are
 official fullnodes only: verification trusts the RPC's answers, so only add
 endpoints you trust.
 
+## Outside testing
+
+Checked in December 2026 by Ryan Gillespie, Optitransfer: `GET /supported`
+with the [x402-conformance](https://github.com/atsp-protocol/x402-conformance)
+suite, plus Optitransfer's own fault-injection cases on `/verify` and
+`/settle` and a live `sui:testnet` payment run (SUI, not USDC or mainnet).
+
 ## Config
 
 | env | default | |
