@@ -4,11 +4,11 @@
  * sequential e2e doesn't exercise. Here we fire many simultaneous requests at
  * the SAME payment and assert the chain saw exactly one broadcast.
  *
- *   1. N concurrent /settle of one fresh payment -> all succeed, one digest,
- *      seller credited exactly once (not N times).
- *   2. N concurrent /settle of the now-spent payment -> all return that same
- *      digest from chain reconstruction, no second broadcast, balance flat.
- *   3. N concurrent /verify racing /settle -> no crash, consistent answers.
+ *   1. N concurrent /settle of one fresh payment -> one success, the rest
+ *      duplicate_settlement with the same digest, seller credited exactly once.
+ *   2. N concurrent /settle of the now-spent payment -> all duplicate_settlement
+ *      with that digest, no second broadcast, balance flat.
+ *   3. N concurrent /verify racing /settle -> no crash, still one success.
  *
  * Reuses the e2e payer/seller keypairs in .secrets (faucets gas if the payer
  * is low). Testnet, SUI asset.
@@ -16,7 +16,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { SuiJsonRpcClient } from "@mysten/sui/jsonRpc";
+import { SuiGrpcClient } from "@mysten/sui/grpc";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction } from "@mysten/sui/transactions";
 import { getFaucetHost, requestSuiFromFaucetV2 } from "@mysten/sui/faucet";
@@ -36,7 +36,11 @@ const check = (name: string, ok: boolean, detail = "") => { console.log(`  ${ok 
 const post = (route: string, body: unknown) =>
   fetch(`${FACILITATOR}${route}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json() as Promise<any>);
 
-async function buildPayment(client: SuiJsonRpcClient, payer: Ed25519Keypair, to: string) {
+/** One settle wins; every other one is told it is a duplicate. */
+const oneSuccess = (rs: any[]) =>
+  rs.filter((r) => r.success === true).length === 1 && rs.filter((r) => r.errorReason === "duplicate_settlement").length === rs.length - 1;
+
+async function buildPayment(client: SuiGrpcClient, payer: Ed25519Keypair, to: string) {
   const tx = new Transaction();
   tx.setSender(payer.toSuiAddress());
   const [coin] = tx.splitCoins(tx.gas, [AMOUNT]);
@@ -52,16 +56,15 @@ async function buildPayment(client: SuiJsonRpcClient, payer: Ed25519Keypair, to:
 }
 
 async function main() {
-  const client = new SuiJsonRpcClient({ url: RPC, network: "testnet" });
+  const client = new SuiGrpcClient({ baseUrl: RPC, network: "testnet" });
   const payer = kp("e2e-payer");
   const seller = kp("e2e-seller");
   const sellerAddr = seller.toSuiAddress();
   console.log(`payer ${payer.toSuiAddress()}\nseller ${sellerAddr}\nconcurrency ${N}, amount ${AMOUNT}\n`);
 
-  // ensure gas — each of the N concurrent settles is its own broadcast, so the
-  // payer needs gas for N transactions plus the test payments
-  const bal = BigInt((await client.getBalance({ owner: payer.toSuiAddress() })).totalBalance);
-  if (bal < 60_000_000n) {
+  // ensure gas for the two payments (each is broadcast once)
+  const bal = BigInt((await client.core.getBalance({ owner: payer.toSuiAddress() })).balance.balance);
+  if (bal < 20_000_000n) {
     console.log("fauceting payer gas…");
     try {
       await requestSuiFromFaucetV2({ host: getFaucetHost("testnet"), recipient: payer.toSuiAddress() });
@@ -74,24 +77,24 @@ async function main() {
   // ---- Test 1: N concurrent settles of one fresh payment ----
   console.log(`— ${N} concurrent /settle of one fresh payment`);
   const body = await buildPayment(client, payer, sellerAddr);
-  const before = BigInt((await client.getBalance({ owner: sellerAddr, coinType: SUI })).totalBalance);
+  const before = BigInt((await client.core.getBalance({ owner: sellerAddr, coinType: SUI })).balance.balance);
   const results = await Promise.all(Array.from({ length: N }, () => post("/settle", body)));
   const successes = results.filter((r) => r.success === true);
   const digests = new Set(results.map((r) => r.transaction).filter(Boolean));
-  check("all N settles succeeded", successes.length === N, `${successes.length}/${N}`);
+  check("exactly one success, the rest duplicate_settlement", oneSuccess(results), `${successes.length}/${N} succeeded`);
   check("exactly one distinct digest", digests.size === 1, [...digests].join(", "));
   const digest = [...digests][0];
   if (digest) await client.waitForTransaction({ digest });
-  const after = BigInt((await client.getBalance({ owner: sellerAddr, coinType: SUI })).totalBalance);
+  const after = BigInt((await client.core.getBalance({ owner: sellerAddr, coinType: SUI })).balance.balance);
   check("seller credited exactly ONCE (single broadcast)", after - before === AMOUNT, `${before} -> ${after} (Δ ${after - before}, expected ${AMOUNT})`);
 
   // ---- Test 2: N concurrent settles of the now-spent payment ----
-  console.log(`— ${N} concurrent /settle of the spent payment (chain reconstruction)`);
-  const before2 = BigInt((await client.getBalance({ owner: sellerAddr, coinType: SUI })).totalBalance);
+  console.log(`— ${N} concurrent /settle of the spent payment`);
+  const before2 = BigInt((await client.core.getBalance({ owner: sellerAddr, coinType: SUI })).balance.balance);
   const replay = await Promise.all(Array.from({ length: N }, () => post("/settle", body)));
   const replayDigests = new Set(replay.map((r) => r.transaction).filter(Boolean));
-  check("all return the original digest", replay.every((r) => r.success === true && r.transaction === digest), `${replayDigests.size} distinct`);
-  const after2 = BigInt((await client.getBalance({ owner: sellerAddr, coinType: SUI })).totalBalance);
+  check("all are duplicate_settlement with the original digest", replay.every((r) => r.errorReason === "duplicate_settlement" && r.transaction === digest), `${replayDigests.size} distinct`);
+  const after2 = BigInt((await client.core.getBalance({ owner: sellerAddr, coinType: SUI })).balance.balance);
   check("no second broadcast (balance flat)", after2 === before2, `Δ ${after2 - before2}`);
 
   // ---- Test 3: concurrent verify racing settle on a fresh payment ----
@@ -101,11 +104,10 @@ async function main() {
     ...Array.from({ length: N }, () => post("/verify", body3)),
     ...Array.from({ length: N }, () => post("/settle", body3)),
   ]);
-  const settleR = mixed.slice(N).filter((r) => r.success === true);
   const settleDigests = new Set(mixed.slice(N).map((r) => r.transaction).filter(Boolean));
   const verifyOk = mixed.slice(0, N).every((r) => typeof r.isValid === "boolean"); // valid or already-spent, never a crash
   check("no malformed responses under verify×settle race", verifyOk && mixed.slice(N).every((r) => typeof r.success === "boolean"));
-  check("settles still collapse to one digest", settleDigests.size === 1 && settleR.length === N, `${settleDigests.size} digest(s), ${settleR.length}/${N} ok`);
+  check("settles still collapse to one success and one digest", settleDigests.size === 1 && oneSuccess(mixed.slice(N)), `${settleDigests.size} digest(s)`);
 
   console.log(`\n${pass} passed, ${fail} failed`);
   process.exit(fail ? 1 : 0);

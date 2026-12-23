@@ -20,7 +20,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { SuiGrpcClient } from "@mysten/sui/grpc";
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
-import { Transaction } from "@mysten/sui/transactions";
+import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
 import { getFaucetHost, requestSuiFromFaucetV2 } from "@mysten/sui/faucet";
 import { toBase64 } from "@mysten/sui/utils";
 
@@ -61,7 +61,9 @@ async function post(route: string, body: unknown): Promise<any> {
 
 /** Build + sign a payment of `amount` `asset` from payer to `to`.
  * Sets the ValidDuring expiration the scheme now requires (current epoch →
- * next, no timestamps), the same way the SDK's own resolver builds it. */
+ * next, no timestamps), the same way the SDK's own resolver builds it.
+ * `expire: false` strips the expiration after building, because the SDK now
+ * fills one in when it is left unset. */
 async function buildPayment(client: SuiGrpcClient, payer: Ed25519Keypair, to: string, amount: bigint, asset: string, opts: { expire?: boolean } = {}) {
   const tx = new Transaction();
   tx.setSender(payer.toSuiAddress());
@@ -97,7 +99,12 @@ async function buildPayment(client: SuiGrpcClient, payer: Ed25519Keypair, to: st
     const [coin] = tx.splitCoins(tx.object(first.objectId), [amount]);
     tx.transferObjects([coin], to);
   }
-  const bytes = await tx.build({ client });
+  let bytes = await tx.build({ client });
+  if (opts.expire === false) {
+    const data = TransactionDataBuilder.fromBytes(bytes);
+    data.expiration = { $kind: "None", None: true };
+    bytes = data.build();
+  }
   const { signature } = await payer.signTransaction(bytes);
   return { transaction: toBase64(bytes), signature };
 }

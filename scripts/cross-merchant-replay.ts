@@ -4,7 +4,8 @@
  * Signs ONE testnet payment to seller A and settles it for A. Then presents the
  * exact same signed bytes to /settle again with seller B as payTo, at the same
  * price. A correct facilitator must refuse B: the chain credited A, not B.
- * A digest-only cache would replay A's success to B.
+ * A digest-only cache would replay A's success to B. A repeat for seller A is
+ * `duplicate_settlement` with A's digest (x402 #3081, settlement step 3).
  *
  * Testnet only; costs one ~1,000,000 MIST SUI payment plus gas.
  *   FACILITATOR_URL=http://localhost:4402 npx tsx scripts/cross-merchant-replay.ts
@@ -66,10 +67,10 @@ async function main() {
   console.log(`seller B settle (same bytes): success=${b.success} ${b.errorReason ?? ""}`);
 
   const again = await settle(body(payload, sellerA));
-  console.log(`seller A retry:  success=${again.success} tx=${again.transaction}`);
+  console.log(`seller A retry:  success=${again.success} tx=${again.transaction} ${again.errorReason ?? ""}`);
 
-  const ok = a.success === true && b.success !== true && again.success === true && again.transaction === a.transaction;
-  console.log(ok ? "PASS — seller B refused, seller A's retry still idempotent" : "FAIL — see results above");
+  const ok = a.success === true && b.success !== true && again.errorReason === "duplicate_settlement" && again.transaction === a.transaction;
+  console.log(ok ? "PASS — seller B refused, seller A's repeat is a duplicate of the original" : "FAIL — see results above");
   process.exit(ok ? 0 : 1);
 }
 
