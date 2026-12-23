@@ -15,6 +15,14 @@ Real Circle USDC, real mainnet broadcasts, 2026-06-12:
 Both: $0.01 USDC (`0xdba3…00e7::usdc::USDC`), `/verify` → `/settle`,
 payer-signed transaction relayed verbatim, funds returned to the payer.
 
+Latest check, 2026-12-23, through the live service:
+
+| | |
+|---|---|
+| settlement digest | [`8S7CJoVdoP7ix9cQpaMCMvJavt6FchqoWSogM7GKZ7gZ`](https://suivision.xyz/txblock/8S7CJoVdoP7ix9cQpaMCMvJavt6FchqoWSogM7GKZ7gZ) |
+| amount | 0.001 SUI (native SUI, not USDC), `/verify` → `/settle` |
+| wallets | payer and payee are both our own test wallets |
+
 ## Production — live service (testnet demo)
 
 **The facilitator is live at https://sui-facilitator.onrender.com**
