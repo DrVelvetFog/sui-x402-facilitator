@@ -9,6 +9,9 @@
  *   4. control: an already-landed payment never answered pending -> duplicate_settlement
  *   5. retry while the tx still hasn't landed -> re-broadcasts the same bytes, success
  *   6. bytes that aren't a Sui transaction -> refused without an RPC lookup
+ *   7. submit itself fails (e.g. timed out) -> settlement_pending with the
+ *      digest; it had landed, so the retry -> success without a re-broadcast
+ *   8. submit fails but the lookup finds it -> success straight away
  *
  *   npx tsx scripts/settle-pending-check.ts
  */
@@ -51,7 +54,7 @@ const credit = [{ owner: { AddressOwner: PAY_TO }, coinType: SUI, amount: AMOUNT
 const landed = (digest: string) => ({ digest, transaction: { data: { sender: payer.toSuiAddress() } }, effects: { status: { status: "success" } }, balanceChanges: credit });
 
 // Mocked chain state, driven per scenario.
-const chain = { onChain: new Set<string>(), lookupThrows: false, waitThrows: false, executes: 0, lookups: 0 };
+const chain = { onChain: new Set<string>(), lookupThrows: false, waitThrows: false, executeThrows: false, landsAnyway: false, executes: 0, lookups: 0 };
 const P = FailoverRpc.prototype as any;
 P.getTransactionBlock = async ({ digest }: { digest: string }) => {
   chain.lookups++;
@@ -63,6 +66,8 @@ P.getCurrentEpoch = async () => 100n;
 P.executeTransactionBlock = async ({ transactionBlock }: { transactionBlock: Uint8Array }) => {
   chain.executes++;
   const digest = TransactionDataBuilder.getDigestFromBytes(transactionBlock);
+  if (chain.landsAnyway) chain.onChain.add(digest);
+  if (chain.executeThrows) throw new Error("submit timed out");
   return { digest, effects: { status: { status: "success" } }, balanceChanges: credit };
 };
 P.waitForTransaction = async ({ digest }: { digest: string }) => {
@@ -119,6 +124,27 @@ const lookupsBefore = chain.lookups;
 const r6 = await settle(d.body);
 check("undecodable bytes -> could_not_be_decoded, no RPC lookup",
   r6.success === false && r6.errorReason === "invalid_exact_sui_payload_transaction_could_not_be_decoded" && chain.lookups === lookupsBefore, { r6, lookups: chain.lookups - lookupsBefore });
+
+// 7: the submit call fails with no answer from the node.
+const e = await payment(5);
+chain.executeThrows = true;
+const r7a = await settle(e.body);
+check("submit failed, not found yet -> settlement_pending with digest + payer",
+  r7a.success === false && r7a.errorReason === "settlement_pending" && r7a.transaction === e.digest && (r7a as any).payer === payer.toSuiAddress(), r7a);
+chain.executeThrows = false; chain.onChain.add(e.digest);
+const executes7 = chain.executes;
+const r7b = await settle(e.body);
+check("it had landed -> retry succeeds, no re-broadcast",
+  r7b.success === true && r7b.transaction === e.digest && chain.executes === executes7, r7b);
+
+// 8: the submit call fails but the transaction is already visible.
+const f = await payment(6);
+chain.executeThrows = true; chain.landsAnyway = true;
+const r8a = await settle(f.body);
+chain.executeThrows = false; chain.landsAnyway = false;
+const r8b = await settle(f.body);
+check("submit failed but found on-chain -> success", r8a.success === true && r8a.transaction === f.digest, r8a);
+check("then duplicate_settlement", r8b.success === false && r8b.errorReason === "duplicate_settlement", r8b);
 
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

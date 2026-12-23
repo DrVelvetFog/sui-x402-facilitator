@@ -292,8 +292,8 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
     return prev;
   }
 
-  // Set once the node acknowledges the broadcast, so a later failure can
-  // still report it (and its payer).
+  // Set just before the broadcast, so any later failure can still report it
+  // (and its payer). A submit that threw may have reached a validator anyway.
   let broadcastDigest = "";
   let broadcastPayer = "";
   // Set when a broadcast's outcome could not be determined even by digest
@@ -342,12 +342,12 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
         throw new Invalid(ERR.invalidExpiration, payer, `current epoch ${epoch} outside ${minEpoch}..${maxEpoch}`);
       }
 
+      broadcastDigest = digest;
+      broadcastPayer = payer;
       const r = await client.executeTransactionBlock({
         transactionBlock: txBytes,
         signature,
       });
-      broadcastDigest = r.digest;
-      broadcastPayer = payer;
       await client.waitForTransaction({ digest: r.digest, timeout: req.maxTimeoutSeconds > 0 ? req.maxTimeoutSeconds * 1000 : 60_000 });
       if (r.effects?.status?.status !== "success") {
         console.log(`settle failed on-chain ${r.digest}: ${r.effects?.status?.error}`);
@@ -369,13 +369,13 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
       }
       console.error("settle error:", e);
       if (broadcastDigest) {
-        // Broadcast went out but the outcome is unknown: look the tx up and
+        // Submitting or waiting failed, so the outcome is unknown: look the tx up and
         // report what actually happened (spec settlement, failure path).
         try {
           const found = await rpc(networkById(network)!).getTransactionBlock({ digest: broadcastDigest });
           if (found) return executedResult(found, body.paymentRequirements, network);
         } catch { /* fall through to settlement_pending */ }
-        // Lookup failed too. The node acknowledged the submission, so report
+        // Still not established, and the transaction may yet execute, so report
         // settlement_pending with the digest: the x402 resource server then
         // retries settle once with the same signed bytes (#3214), matching
         // @x402/sui (#3082) and the EVM/SVM mechanisms. The claim is released

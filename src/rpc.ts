@@ -23,6 +23,13 @@ import type {
 } from "@mysten/sui/jsonRpc";
 
 const CALL_TIMEOUT_MS = Number(process.env.RPC_TIMEOUT_MS ?? 20_000);
+// Zero or NaN would abort every call at once and read as bad payments: fail at startup.
+if (!Number.isFinite(CALL_TIMEOUT_MS) || CALL_TIMEOUT_MS <= 0) {
+  throw new Error("RPC_TIMEOUT_MS must be a positive number");
+}
+/** How long an endpoint that hung is tried last instead of first. A settle
+ * makes several calls; without this each one would wait out the timeout again. */
+const HUNG_COOLDOWN_MS = 30_000;
 
 /** gRPC statuses every honest node answers identically — a protocol rejection,
  * not a transport hiccup. Don't fail over on these. */
@@ -69,25 +76,34 @@ function balanceChangesOf(tx: any): any[] {
   }));
 }
 
-type GrpcClientOptions = ConstructorParameters<typeof SuiGrpcClient>[0];
-
 export class FailoverRpc {
   private clients: SuiGrpcClient[];
+  private hungUntil: number[];
   constructor(urls: string[], network: string) {
     if (urls.length === 0) throw new Error("no RPC urls configured");
-    this.clients = urls.map((baseUrl) =>
-      new SuiGrpcClient({ network, baseUrl, timeout: CALL_TIMEOUT_MS } as GrpcClientOptions));
+    this.clients = urls.map((baseUrl) => new SuiGrpcClient({ network, baseUrl }));
+    this.hungUntil = urls.map(() => 0);
   }
 
-  /** Run `op` against each endpoint until one answers or a deterministic error stops us. */
-  private async run<T>(op: (c: SuiGrpcClient) => Promise<T>): Promise<T> {
+  /**
+   * Run `op` against each endpoint until one answers or a deterministic error
+   * stops us. Every attempt gets its own deadline; `op` must pass `signal` to
+   * the SDK call, which is the only per-call limit the SDK honours (it ignores
+   * a `timeout` given to the client constructor).
+   */
+  private async run<T>(op: (c: SuiGrpcClient, signal: AbortSignal) => Promise<T>): Promise<T> {
+    const now = Date.now();
+    const hung = (i: number) => Number(this.hungUntil[i] > now);
+    const order = this.clients.map((_, i) => i).sort((a, b) => hung(a) - hung(b));
     let lastErr: unknown;
-    for (let i = 0; i < this.clients.length; i++) {
+    for (const i of order) {
+      const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
       try {
-        return await op(this.clients[i]);
+        return await op(this.clients[i], signal);
       } catch (err) {
         lastErr = err;
-        if (isDeterministic(err) || i === this.clients.length - 1) throw err;
+        if (signal.aborted) this.hungUntil[i] = Date.now() + HUNG_COOLDOWN_MS;
+        if (isDeterministic(err) || i === order[order.length - 1]) throw err;
         console.warn(`rpc endpoint ${i} failed (${(err as any)?.message ?? err}); trying next`);
       }
     }
@@ -101,27 +117,35 @@ export class FailoverRpc {
    * closed, never read an unreachable node as "not executed".
    */
   async getTransactionBlock(input: { digest: string }): Promise<SuiTransactionBlockResponse | null> {
-    try {
-      const r = await this.run((c) => c.getTransaction({
-        digest: input.digest,
-        include: { balanceChanges: true, transaction: true },
-      }));
-      const tx = txOf(r);
-      return {
-        digest: tx.digest,
-        transaction: { data: { sender: tx.transaction?.sender } },
-        effects: { status: statusOf(tx) },
-        balanceChanges: balanceChangesOf(tx),
-      } as unknown as SuiTransactionBlockResponse;
-    } catch (err) {
-      if (isTxNotFound(err, input.digest)) return null;
-      throw err;
-    }
+    const r = await this.run(async (c, signal) => {
+      try {
+        return await c.getTransaction({
+          digest: input.digest,
+          signal,
+          include: { balanceChanges: true, transaction: true },
+        });
+      } catch (err) {
+        // A miss is an answer, not a failure, and the usual one for a new
+        // payment. Settle it here: the SDK's plain Error has no code, so run()
+        // would fail over and a broken backup would sink every new payment.
+        if (isTxNotFound(err, input.digest)) return null;
+        throw err;
+      }
+    });
+    if (r === null) return null;
+    const tx = txOf(r);
+    return {
+      digest: tx.digest,
+      transaction: { data: { sender: tx.transaction?.sender } },
+      effects: { status: statusOf(tx) },
+      balanceChanges: balanceChangesOf(tx),
+    } as unknown as SuiTransactionBlockResponse;
   }
 
   async dryRunTransactionBlock(input: { transactionBlock: Uint8Array }): Promise<DryRunTransactionBlockResponse> {
-    const r = await this.run((c) => c.simulateTransaction({
+    const r = await this.run((c, signal) => c.simulateTransaction({
       transaction: input.transactionBlock,
+      signal,
       include: { balanceChanges: true, transaction: true },
     }));
     const tx = txOf(r);
@@ -140,8 +164,11 @@ export class FailoverRpc {
     // check is LOAD-BEARING — it dedups an already-committed digest before we
     // call execute, so a replayed settle can't observe a fresh success and
     // re-release the resource.
-    const r = await this.run((c) => c.executeTransaction({
+    // The same property makes failover safe here: if the first endpoint timed
+    // out but did submit, the next one returns that same transaction's result.
+    const r = await this.run((c, signal) => c.executeTransaction({
       transaction: input.transactionBlock,
+      signal,
       signatures: [input.signature],
       include: { balanceChanges: true },
     }));
@@ -156,17 +183,18 @@ export class FailoverRpc {
   /** Current epoch, for the settle-time expiration window (scheme spec,
    * settlement step 2). A failure THROWS so settle fails closed. */
   async getCurrentEpoch(): Promise<bigint> {
-    const r: any = await this.run((c) =>
-      (c as any).ledgerService.getEpoch({ readMask: { paths: ["epoch"] } }));
+    const r: any = await this.run((c, signal) =>
+      (c as any).ledgerService.getEpoch({ readMask: { paths: ["epoch"] } }, { abort: signal }));
     const e = r?.response?.epoch?.epoch;
     if (e === null || e === undefined) throw new Error("epoch missing from getEpoch response");
     return BigInt(e);
   }
 
   /** waitForTransaction has its own poll semantics — the gRPC client's native
-   * wait shares the base CoreClient poll, so patience matches the old transport. */
+   * wait shares the base CoreClient poll. Patience per endpoint is `timeout` or
+   * the per-call deadline, whichever is shorter. */
   async waitForTransaction(input: { digest: string; timeout?: number }): Promise<SuiTransactionBlockResponse> {
-    const r = await this.run((c) => c.waitForTransaction({ digest: input.digest, timeout: input.timeout }));
+    const r = await this.run((c, signal) => c.waitForTransaction({ digest: input.digest, timeout: input.timeout, signal }));
     const tx = txOf(r);
     return { digest: tx.digest, effects: { status: statusOf(tx) } } as unknown as SuiTransactionBlockResponse;
   }
