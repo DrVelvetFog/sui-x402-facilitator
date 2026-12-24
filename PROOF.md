@@ -22,7 +22,16 @@ Latest check, 2026-12-24, through the live service:
 | USDC | $0.01, returned to the payer | [`7CEg26bEzHbWWrovXMxgCKuef4xamfWkY8jbE7hznMmc`](https://suivision.xyz/txblock/7CEg26bEzHbWWrovXMxgCKuef4xamfWkY8jbE7hznMmc) |
 | native SUI | 0.001 SUI | [`9bWF4ELZ9Cz248H52pxykKHaTESYEMJ3FmExsaqUL1pu`](https://suivision.xyz/txblock/9bWF4ELZ9Cz248H52pxykKHaTESYEMJ3FmExsaqUL1pu) |
 
-`/verify` → `/settle`; payer and payee are both our own test wallets.
+The same day, also through the live service, four ways to pay $0.01:
+
+| the payer spent | `payTo` received | digest |
+|---|---|---|
+| 0.01 USDC, no gas and no SUI | 0.01 USDC | [`GMXLdXoxUtHax4z5DtNKehF2m26Dub9J3o6cZKcHZYa9`](https://suivision.xyz/txblock/GMXLdXoxUtHax4z5DtNKehF2m26Dub9J3o6cZKcHZYa9) |
+| 0.01 USDSUI, no gas and no SUI | 0.01 USDSUI | [`EWXdPNJzjrapXsYifswSnZGCdz78EVKhVW6kiN7KaFM4`](https://suivision.xyz/txblock/EWXdPNJzjrapXsYifswSnZGCdz78EVKhVW6kiN7KaFM4) |
+| SUI, swapped in the same transaction | 0.01 USDC | [`BG51GX6kjmKDBsvMcEViwGMCjFWLz6WkevnjGhgek14`](https://suivision.xyz/txblock/BG51GX6kjmKDBsvMcEViwGMCjFWLz6WkevnjGhgek14) |
+| SUI, swapped in the same transaction | 0.01 USDSUI | [`5ZJ3kGmq6TWuQnkyrZFjm44BUUeDj958HioVBTnH3Zei`](https://suivision.xyz/txblock/5ZJ3kGmq6TWuQnkyrZFjm44BUUeDj958HioVBTnH3Zei) |
+
+All `/verify` → `/settle`; payer and payee are both our own test wallets.
 
 ## Production — live service (testnet demo)
 

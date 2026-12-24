@@ -177,14 +177,12 @@ async function main() {
     ok = ok && pass;
   }
 
-  // 5. idempotency: re-settle the SAME payment. The facilitator's executed-first
-  // getTransactionBlock check now hits the just-committed tx and returns the
-  // original digest WITHOUT re-broadcasting — exercises the getTransaction
-  // adapter on a real committed programmable tx (executedResult path).
-  console.log("\n— /settle again (idempotency)");
+  // 5. settling the SAME payment again must be refused as a duplicate that
+  // names the original digest.
+  console.log("\n— /settle again (must be a duplicate)");
   const s2 = await post("/settle", requestBody(payload, sellerAddr));
-  const idem = s2.success === true && s2.transaction === s.transaction;
-  console.log(`  ${idem ? "✓" : "✗"} idempotent re-settle — success=${s2.success} digest=${s2.transaction} same=${s2.transaction === s.transaction}`);
+  const idem = s2.success === false && s2.errorReason === "duplicate_settlement" && s2.transaction === s.transaction;
+  console.log(`  ${idem ? "✓" : "✗"} duplicate refused — success=${s2.success} reason=${s2.errorReason} digest=${s2.transaction} same=${s2.transaction === s.transaction}`);
   ok = ok && idem;
 
   // 6. a tampered signature MUST be rejected at verify (fail closed)
