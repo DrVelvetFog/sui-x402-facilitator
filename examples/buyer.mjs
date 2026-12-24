@@ -1,0 +1,82 @@
+/**
+ * Buys from an x402 endpoint on Sui, such as shop.mjs. Testnet only.
+ *
+ *   node examples/buyer.mjs http://localhost:4500/report
+ *
+ * The first run creates a test wallet and prints its address; send it testnet
+ * USDC from https://faucet.circle.com. It needs no SUI: the payment is gas-free.
+ * The key is kept in .secrets/buyer.key, or KEY_FILE.
+ */
+import fs from "node:fs";
+import path from "node:path";
+import { SuiGrpcClient } from "@mysten/sui/grpc";
+import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
+import { Transaction } from "@mysten/sui/transactions";
+import { toBase64 } from "@mysten/sui/utils";
+
+const keyFile = process.env.KEY_FILE ?? ".secrets/buyer.key";
+if (!fs.existsSync(keyFile)) {
+  const wallet = new Ed25519Keypair();
+  fs.mkdirSync(path.dirname(keyFile), { recursive: true });
+  fs.writeFileSync(keyFile, wallet.getSecretKey(), { mode: 0o600 });
+  console.log(`New test wallet: ${wallet.toSuiAddress()}\nSend it testnet USDC from https://faucet.circle.com, then run this again.`);
+  process.exit(0);
+}
+const buyer = Ed25519Keypair.fromSecretKey(fs.readFileSync(keyFile, "utf8").trim());
+
+const url = process.argv[2] ?? "http://localhost:4500/report";
+const MAX_AMOUNT = 10_000n; // never pay more than this, whatever the shop asks: 0.01 USDC
+const decode = (header) => JSON.parse(Buffer.from(header, "base64").toString("utf8"));
+
+// 1. Ask, and read the price.
+const first = await fetch(url);
+if (first.status !== 402) throw new Error(`expected 402, got ${first.status}`);
+const { accepts, resource } = decode(first.headers.get("payment-required"));
+const offer = accepts.find((a) => a.scheme === "exact" && a.network === "sui:testnet");
+if (!offer) throw new Error("the shop doesn't take exact payments on sui:testnet");
+if (BigInt(offer.amount) > MAX_AMOUNT) throw new Error(`the price ${offer.amount} is over the limit ${MAX_AMOUNT}`);
+console.log(`price: ${offer.amount} of ${offer.asset}`);
+
+// 2. Build and sign a transfer of exactly that amount. Nothing is sent to the chain here.
+const client = new SuiGrpcClient({ network: "testnet", baseUrl: "https://fullnode.testnet.sui.io:443" });
+const [{ systemState }, { chainIdentifier }] = await Promise.all([
+  client.core.getCurrentSystemState(),
+  client.core.getChainIdentifier(),
+]);
+const tx = new Transaction();
+tx.setSender(buyer.toSuiAddress());
+tx.setExpiration({
+  ValidDuring: {
+    minEpoch: String(systemState.epoch),
+    maxEpoch: String(BigInt(systemState.epoch) + 1n),
+    minTimestamp: null,
+    maxTimestamp: null,
+    chain: chainIdentifier,
+    nonce: Math.floor(Math.random() * 2 ** 32),
+  },
+});
+tx.moveCall({
+  target: "0x2::balance::send_funds",
+  typeArguments: [offer.asset],
+  arguments: [tx.balance({ type: offer.asset, balance: BigInt(offer.amount) }), tx.pure.address(offer.payTo)],
+});
+const bytes = await tx.build({ client });
+const { signature } = await buyer.signTransaction(bytes);
+console.log(`gas-free: ${String(Transaction.from(bytes).getData().gasData.price) === "0"}`);
+
+// 3. Ask again with the payment. On a 503 or a lost answer, resend the same one: never build a second.
+const payment = Buffer.from(JSON.stringify({
+  x402Version: 2,
+  resource,
+  accepted: offer,
+  payload: { transaction: toBase64(bytes), signature },
+})).toString("base64");
+let answer;
+for (let tries = 0; tries < 3 && (!answer || answer.status >= 500); tries++) {
+  answer = await fetch(url, { headers: { "PAYMENT-SIGNATURE": payment } }).catch(() => undefined);
+}
+if (!answer) throw new Error("no answer from the shop; the payment may have gone through");
+console.log(answer.status, await answer.text());
+const receipt = answer.headers.get("payment-response");
+if (receipt) console.log("receipt:", decode(receipt));
+if (answer.status !== 200) process.exit(1);

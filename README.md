@@ -32,6 +32,33 @@ The same endpoint waives payment for wallets holding a
 see [`por-sdk`](https://www.npmjs.com/package/por-sdk)). *Humans verify once
 and read free; agents pay per call.*
 
+## Charge for your own API
+
+[`examples/shop.mjs`](examples/shop.mjs) is a paid endpoint in one file, with no
+packages to install (Node 20+). It uses the hosted facilitator, and payments go
+straight to your address:
+
+```sh
+PAY_TO=0x<your Sui address> node examples/shop.mjs
+```
+
+That sells `GET /report` for 0.01 USDC on testnet. Put your own work in
+`makeReport()`, and set `NETWORK=sui:mainnet` for real money. It runs your code
+before charging, delivers once per payment, and handles late or lost answers
+from the facilitator. Before you go live, move its two lists of payments from
+memory to a database.
+
+To buy from it on testnet:
+
+```sh
+npm install
+node examples/buyer.mjs http://localhost:4500/report
+```
+
+The first run creates a test wallet and prints its address. Send it testnet USDC
+from [Circle's faucet](https://faucet.circle.com) and run it again. It needs no
+SUI: the payment is gas-free.
+
 ## Endpoints
 
 ```
@@ -156,7 +183,8 @@ settles of one payment credit the recipient exactly once (single broadcast).
 
 These run offline, against stand-in nodes: `tsx scripts/replay-check.ts` (one
 payment can't succeed twice, including after a restart), `routes-check.ts`,
-`rpc-timeout-check.ts` and `settle-pending-check.ts`.
+`rpc-timeout-check.ts`, `settle-pending-check.ts` and `shop-check.ts` (the example
+shop delivers once per payment).
 
 With `ENOKI_KEY` set (in `.env`), the gas station has its own tests:
 `tsx scripts/enoki-test.ts` (one-call sponsorship probe) and
