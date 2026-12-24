@@ -7,6 +7,7 @@
  * USDC from https://faucet.circle.com. It needs no SUI: the payment is gas-free.
  * The key is kept in .secrets/buyer.key, or KEY_FILE.
  */
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { SuiGrpcClient } from "@mysten/sui/grpc";
@@ -31,7 +32,7 @@ const decode = (header) => JSON.parse(Buffer.from(header, "base64").toString("ut
 // 1. Ask, and read the price.
 const first = await fetch(url);
 if (first.status !== 402) throw new Error(`expected 402, got ${first.status}`);
-const { accepts, resource } = decode(first.headers.get("payment-required"));
+const { accepts, resource, extensions } = decode(first.headers.get("payment-required"));
 const offer = accepts.find((a) => a.scheme === "exact" && a.network === "sui:testnet");
 if (!offer) throw new Error("the shop doesn't take exact payments on sui:testnet");
 if (BigInt(offer.amount) > MAX_AMOUNT) throw new Error(`the price ${offer.amount} is over the limit ${MAX_AMOUNT}`);
@@ -64,19 +65,32 @@ const bytes = await tx.build({ client });
 const { signature } = await buyer.signTransaction(bytes);
 console.log(`gas-free: ${String(Transaction.from(bytes).getData().gasData.price) === "0"}`);
 
-// 3. Ask again with the payment. On a 503 or a lost answer, resend the same one: never build a second.
+// 3. If the shop takes payment IDs, add a random one. It proves a resend comes from us, so keep it private.
+const paymentId = extensions?.["payment-identifier"];
+const withId = paymentId && {
+  "payment-identifier": { ...paymentId, info: { ...paymentId.info, id: `pay_${randomUUID()}` } },
+};
+
+// 4. Ask again with the payment. On a 503 or a lost answer, resend the same one: never build a second.
 const payment = Buffer.from(JSON.stringify({
   x402Version: 2,
   resource,
   accepted: offer,
   payload: { transaction: toBase64(bytes), signature },
+  ...(withId ? { extensions: withId } : {}),
 })).toString("base64");
-let answer;
+let answer, content;
 for (let tries = 0; tries < 3 && (!answer || answer.status >= 500); tries++) {
-  answer = await fetch(url, { headers: { "PAYMENT-SIGNATURE": payment } }).catch(() => undefined);
+  try {
+    const r = await fetch(url, { headers: { "PAYMENT-SIGNATURE": payment } });
+    content = await r.text();
+    answer = r;
+  } catch {
+    // the answer was lost on the way: ask again
+  }
 }
 if (!answer) throw new Error("no answer from the shop; the payment may have gone through");
-console.log(answer.status, await answer.text());
+console.log(answer.status, content);
 const receipt = answer.headers.get("payment-response");
 if (receipt) console.log("receipt:", decode(receipt));
 if (answer.status !== 200) process.exit(1);

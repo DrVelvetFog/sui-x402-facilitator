@@ -44,9 +44,16 @@ PAY_TO=0x<your Sui address> node examples/shop.mjs
 
 That sells `GET /report` for 0.01 USDC on testnet. Put your own work in
 `makeReport()`, and set `NETWORK=sui:mainnet` for real money. It runs your code
-before charging, delivers once per payment, and handles late or lost answers
-from the facilitator. Before you go live, move its two lists of payments from
-memory to a database.
+before charging, charges once per payment, and handles late or lost answers
+from the facilitator. Before you go live, move its record of sales from memory
+to a database.
+
+If a buyer pays and loses the answer, sending the same request again gets it
+back for up to an hour. That needs a payment ID (x402's
+[`payment-identifier`](https://github.com/x402-foundation/x402/blob/main/specs/extensions/payment_identifier.md)
+extension), which `buyer.mjs` adds. A Sui payment is public once it's on chain,
+so without an ID the shop can't tell the buyer from someone who copied the
+payment, and answers only once.
 
 To buy from it on testnet:
 

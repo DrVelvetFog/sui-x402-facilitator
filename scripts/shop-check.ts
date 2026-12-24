@@ -1,6 +1,7 @@
 /**
  * examples/shop.mjs against a stand-in facilitator: it must deliver exactly once
- * per payment, including when the facilitator's answer is late, lost or unclear.
+ * per payment, including when the facilitator's answer is late, lost or unclear,
+ * and give a saved answer back only to the buyer who paid.
  * Offline; run with `tsx scripts/shop-check.ts`.
  */
 import http from "node:http";
@@ -23,6 +24,7 @@ const no = (errorReason: string, id = "") => ({ success: false, errorReason, tra
 const script: Record<string, (object | "lost")[]> = {};
 const refuse = new Set<string>();
 const calls: string[] = [];
+const slow = new Set<string>();
 let last: any;
 let down = false;
 const facilitator = http.createServer(async (req, res) => {
@@ -35,6 +37,7 @@ const facilitator = http.createServer(async (req, res) => {
   calls.push(`${req.url} ${id}`);
   if (down) return void res.writeHead(500).end("{}");
   if (req.url === "/verify") return say(refuse.has(id) ? { isValid: false, invalidReason: "nope" } : { isValid: true, payer: "0xb" });
+  if (slow.has(id)) await new Promise((r) => setTimeout(r, 500));
   const next = script[id]?.shift() ?? no("duplicate_settlement", id);
   return next === "lost" ? void req.socket.destroy() : say(next);
 });
@@ -53,12 +56,14 @@ await new Promise<void>((resolve, reject) => {
   shop.once("exit", (code) => reject(new Error(`the shop stopped: ${code}`)));
 });
 
-async function buy(id?: string, header?: string) {
-  const h = header ?? (id && encode({ x402Version: 2, payload: { transaction: id, signature: "s" } }));
-  const r = await fetch(`http://localhost:${PORT}/report`, h ? { headers: { "PAYMENT-SIGNATURE": h } } : {});
+async function buy(id?: string, header?: string, buyerId?: unknown, signal?: AbortSignal) {
+  const extensions = buyerId === undefined ? {} : { extensions: { "payment-identifier": { info: { required: false, id: buyerId } } } };
+  const h = header ?? (id && encode({ x402Version: 2, payload: { transaction: id, signature: "s" }, ...extensions }));
+  const r = await fetch(`http://localhost:${PORT}/report`, { signal, headers: h ? { "PAYMENT-SIGNATURE": h } : {} });
   const body: any = await r.json();
   return { status: r.status, got: "report" in body, body, terms: decode(r.headers.get("payment-required")), receipt: decode(r.headers.get("payment-response")) };
 }
+const buyAs = (buyerId: unknown, id: string, signal?: AbortSignal) => buy(id, undefined, buyerId, signal);
 const count = (call: string) => calls.filter((c) => c === call).length;
 
 try {
@@ -104,6 +109,43 @@ try {
   check("resent: delivered without paying twice", resent.status === 200 && resent.got, resent);
   const more = await Promise.all([buy("unclear"), buy("lost"), buy("pending")]);
   check("and only once each", more.every((m) => m.status === 402 && !m.got), more.map((m) => m.status));
+
+  // Buyers who set a payment ID.
+  const ME = "pay_0123456789abcdef", COPYCAT = "pay_fedcba9876543210";
+  check("the 402 offers payment IDs", ask.terms.extensions?.["payment-identifier"]?.info?.required === false, ask.terms);
+  script.mine = [ok("mine")];
+  const mine = await buyAs(ME, "mine");
+  check("the ID isn't passed to the facilitator", mine.got && !JSON.stringify(last).includes(ME), last);
+  const back = await buyAs(ME, "mine");
+  check("resent with the ID: the same answer and receipt, charged once", back.status === 200 && back.body.madeAt === mine.body.madeAt && back.receipt?.transaction === "D-mine" && count("/settle mine") === 1, back);
+  const copies = await Promise.all([buy("mine"), buyAs(COPYCAT, "mine"), buyAs(COPYCAT, "mine\n"), buyAs(ME, "good"), buyAs(COPYCAT, "good")]);
+  check("a copied payment gets nothing", copies.every((c) => c.status >= 400 && !c.got), copies);
+  const other = await buyAs(ME, "other");
+  check("same ID, another payment: 409, not checked or charged", other.status === 409 && !calls.some((c) => c.endsWith(" other")), other);
+  const odd = await Promise.all(["short", "x".repeat(129), "has spaces in it!", 7, null].map((b) => buyAs(b, "odd")));
+  check("bad IDs: 400, not checked or charged", odd.every((o) => o.status === 400) && !calls.some((c) => c.endsWith(" odd")), odd);
+
+  script.dropped = [ok("dropped")];
+  slow.add("dropped");
+  const gone = await buyAs("pay_dropped_12345", "dropped", AbortSignal.timeout(150)).catch(() => "gone");
+  const found = await buyAs("pay_dropped_12345", "dropped");
+  check("buyer cut off mid-payment: gets the answer on asking again, charged once", gone === "gone" && found.got && count("/settle dropped") === 1, found);
+
+  script.crowd = [ok("crowd")];
+  const crowd = await Promise.all([1, 2, 3].map(() => buyAs("pay_crowd_1234567", "crowd")));
+  check("three times at once with the ID: one answer, charged once", new Set(crowd.map((c) => c.body.madeAt)).size === 1 && crowd.every((c) => c.got) && count("/settle crowd") === 1, crowd);
+
+  script.stuck = [no("settlement_pending", "stuck"), no("settlement_pending", "stuck"), no("settlement_pending", "stuck"), ok("stuck")];
+  const stuck = await buyAs("pay_stuck_1234567", "stuck");
+  const grab = await Promise.all([buy("stuck"), buyAs(COPYCAT, "stuck")]);
+  const freed = await buyAs("pay_stuck_1234567", "stuck");
+  check("outcome unknown: a copycat can't take it, the buyer can", stuck.status === 503 && grab.every((g) => g.status === 402 && !g.got) && freed.got, { stuck, grab, freed });
+
+  script.flop = [no("transaction_failed", "flop")];
+  script.retry = [ok("retry")];
+  const flop = await buyAs("pay_retry_1234567", "flop");
+  const retry = await buyAs("pay_retry_1234567", "retry");
+  check("payment failed: the ID can be used for the next try", flop.status === 402 && retry.got, { flop, retry });
 
   down = true;
   const off = await buy("off");
