@@ -6,6 +6,7 @@
 import http from "node:http";
 import { NETWORKS } from "./config.js";
 import { settle, supported, verify } from "./facilitator.js";
+import { isValidSuiAddress, normalizeSuiAddress } from "@mysten/sui/utils";
 import { sponsor, executeSponsored, sponsorshipEnabled } from "./enoki.js";
 
 const MAX_BODY = 256 * 1024; // signed Sui tx payloads are ~2–6 KB; be generous
@@ -23,9 +24,12 @@ const buckets = new Map<string, { min: number; n: number }>();
 // Client IP = the LAST x-forwarded-for hop — the one our trusted proxy (Render)
 // appends from the real socket. Any client-supplied prefix is attacker-
 // controlled, so keying the limiter on xff[0] let an attacker bypass it by
-// rotating spoofed values. Fall back to the socket address off-platform.
+// rotating spoofed values. With no proxy in front the whole header is
+// attacker-controlled, so it is read only on Render (which sets RENDER) or when
+// TRUST_PROXY=1 says there is one; otherwise the socket address is used.
+const TRUST_PROXY = process.env.TRUST_PROXY === "1" || process.env.RENDER === "true";
 function clientIp(req: http.IncomingMessage): string {
-  const xff = req.headers["x-forwarded-for"];
+  const xff = TRUST_PROXY ? req.headers["x-forwarded-for"] : undefined;
   if (typeof xff === "string" && xff.length) {
     const hops = xff.split(",").map((s) => s.trim()).filter(Boolean);
     if (hops.length) return hops[hops.length - 1];
@@ -69,6 +73,14 @@ function globalSponsorAllowed(): boolean {
   if (globalSponsor.day !== day) globalSponsor = { day, n: 0 };
   if (globalSponsor.n >= SPONSOR_GLOBAL_DAILY_CAP) return false;
   globalSponsor.n++; return true;
+}
+/** Give both counts back when a request got no gas, so failed requests can't
+ * use up the day's total for everybody. */
+function sponsorRefund(addr: string): void {
+  const day = Math.floor(Date.now() / 86_400_000);
+  const e = sponsorCount.get(addr);
+  if (e && e.day === day && e.n > 0) e.n--;
+  if (globalSponsor.day === day && globalSponsor.n > 0) globalSponsor.n--;
 }
 
 export function json(res: http.ServerResponse, code: number, body: unknown) {
@@ -131,20 +143,24 @@ export async function facilitatorRoutes(req: http.IncomingMessage, res: http.Ser
     if (rateLimited(ip)) { json(res, 429, { error: "rate limited" }); return true; }
     let body: any;
     try { body = await readBody(req); } catch { json(res, 400, { error: "invalid_payload" }); return true; }
-    const { sender, transactionKindBytes, network, recipients } = body ?? {};
-    if (typeof sender !== "string" || typeof transactionKindBytes !== "string" || typeof network !== "string") {
+    const { transactionKindBytes, network, recipients } = body ?? {};
+    // One spelling per address, so neither the cap nor the counter's size
+    // depends on how the caller writes it.
+    const sender = typeof body?.sender === "string" ? normalizeSuiAddress(body.sender) : "";
+    if (!isValidSuiAddress(sender) || typeof transactionKindBytes !== "string" || typeof network !== "string") {
       json(res, 400, { error: "sender, transactionKindBytes, network required" }); return true;
     }
     const net = NETWORKS.find((n) => n.id === network);
     if (!net) { json(res, 400, { error: "unsupported network" }); return true; }
     if (!sponsorAllowed(sender)) { json(res, 429, { error: "daily sponsorship limit reached" }); return true; }
-    if (!globalSponsorAllowed()) { json(res, 503, { error: "sponsorship temporarily unavailable" }); return true; }
+    if (!globalSponsorAllowed()) { sponsorCount.get(sender)!.n--; json(res, 503, { error: "sponsorship temporarily unavailable" }); return true; }
     // Allow-list the payer plus any declared payees so Enoki permits the payment
     // recipient. The caller scopes its own payees; gas spend is capped above.
     const allowed = [sender, ...(Array.isArray(recipients) ? recipients.filter((r: unknown) => typeof r === "string") : [])];
     try {
       json(res, 200, await sponsor(net.id.split(":")[1], transactionKindBytes, sender, allowed));
     } catch (e: any) {
+      sponsorRefund(sender);
       json(res, 502, { error: String(e?.message ?? e) });
     }
     return true;

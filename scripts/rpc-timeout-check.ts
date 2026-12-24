@@ -3,8 +3,8 @@
  * finding C: the SDK ignores a constructor `timeout`, so nothing had a deadline).
  *
  * Runs FailoverRpc against local servers that accept a call and never finish
- * it, with a backup that answers at once, and checks that a "not found" from a
- * healthy primary never depends on the backup. No network, no funds.
+ * it, with a backup that answers at once, and checks that a broken or hung
+ * backup never sinks a new payment. No network, no funds.
  *
  *   npx tsx scripts/rpc-timeout-check.ts
  */
@@ -25,9 +25,10 @@ const stallsMidReply = () => server((_q, res) => {
   res.writeHead(200, { "content-type": "application/grpc-web+proto" });
   res.write(Buffer.from([0, 0, 0, 0, 50, 1])); // announces 50 bytes, sends 1
 });
+const DIGEST = "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S";
 // Answers every call with gRPC NOT_FOUND: a real answer, and a deterministic one.
 const answers = () => server((_q, res) => {
-  res.writeHead(200, { "content-type": "application/grpc-web+proto", "grpc-status": "5", "grpc-message": "nope" });
+  res.writeHead(200, { "content-type": "application/grpc-web+proto", "grpc-status": "5", "grpc-message": `Transaction ${DIGEST} not found` });
   res.end();
 });
 
@@ -36,7 +37,6 @@ function check(name: string, ok: boolean, got: unknown) {
   console.log(`${ok ? "PASS" : "FAIL"}  ${name}${ok ? "" : `\n      got ${JSON.stringify(got)}`}`);
   if (!ok) failed++;
 }
-const DIGEST = "4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S";
 const HUNG = Symbol("still hanging");
 async function timed(op: Promise<unknown>) {
   const t = Date.now();
@@ -76,10 +76,12 @@ await timed(r.getTransactionBlock({ digest: DIGEST }));
 const second = await timed(r.getTransactionBlock({ digest: DIGEST }));
 check("next call goes straight to the backup", second.ms < 300 && slow.hits === 1 && good.hits === 2, { ...second, slow: slow.hits, good: good.hits });
 
-// "Not found" from a healthy primary is final: the backup's health is irrelevant.
+// Every node is asked about a digest, but one that is down is passed over.
 const [healthy, broken] = [await answers(), await server((q) => q.socket.destroy())];
 const fresh = await timed(new FailoverRpc([healthy.url, broken.url], "testnet").getTransactionBlock({ digest: DIGEST }));
-check("new payment is a miss even if the backup is broken", fresh.out.v === null && broken.hits === 0, { ...fresh, broken: broken.hits });
+check("new payment is a miss even if the backup is broken", fresh.out.v === null && broken.hits > 0 && fresh.ms < 300, { ...fresh, broken: broken.hits });
+const hungBackup = await timed(new FailoverRpc([healthy.url, (await silent()).url], "testnet").getTransactionBlock({ digest: DIGEST }));
+check("new payment is a miss even if the backup hangs", hungBackup.out.v === null && hungBackup.ms < 2_500, hungBackup);
 
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");
 process.exit(failed ? 1 : 0);

@@ -105,10 +105,10 @@ re-asserts the balance change from **execution** results, not the simulation.
 
 Same transaction bytes ⇒ same Sui digest ⇒ same settlement. Concurrent settles
 of one payment collapse into a single broadcast (in-flight promise cache), and
-a settle retry after a process restart finds the digest on-chain and returns
-the original outcome reconstructed from execution truth. Sui's digest
-uniqueness + consumed coin objects make double-settlement fail closed at the
-chain level regardless.
+a settle repeated after a process restart is recognised from the chain and
+answered `duplicate_settlement` with the original digest. Run one process per
+deployment: claims aren't shared between processes (see
+[SECURITY.md](SECURITY.md)).
 
 ### Error codes
 
@@ -132,6 +132,10 @@ idempotency, and spent-payment re-verification — 12 checks, all against real
 testnet broadcasts. `npm run stress` adds concurrency races: 12 simultaneous
 settles of one payment credit the recipient exactly once (single broadcast).
 
+These run offline, against stand-in nodes: `tsx scripts/replay-check.ts` (one
+payment can't succeed twice, including after a restart), `routes-check.ts`,
+`rpc-timeout-check.ts` and `settle-pending-check.ts`.
+
 With `ENOKI_KEY` set (in `.env`), the gas station has its own tests:
 `tsx scripts/enoki-test.ts` (one-call sponsorship probe) and
 `tsx scripts/sponsored-e2e.ts` (full build → sponsor → sign → execute loop,
@@ -141,8 +145,10 @@ proving the payer pays zero gas).
 
 `SUI_TESTNET_RPC` / `SUI_MAINNET_RPC` accept a **comma-separated failover
 list** (first = primary). Calls retry across endpoints on transport failures
-(network error, timeout, 5xx, 429) but not on deterministic JSON-RPC errors —
-an honest node returns the same protocol answer everywhere. Defaults are
+(network error, timeout, 5xx, 429, access refused) but not on deterministic
+protocol errors — an honest node returns the same answer everywhere. Digest
+lookups ask every endpoint, since "not found" may only mean that one is behind.
+Defaults are
 official fullnodes only: verification trusts the RPC's answers, so only add
 endpoints you trust.
 
@@ -163,6 +169,7 @@ suite, plus Optitransfer's own fault-injection cases on `/verify` and
 | `SUI_MAINNET_RPC` | `https://fullnode.mainnet.sui.io:443` | comma-separated failover list |
 | `RPC_TIMEOUT_MS` | `20000` | per-call timeout before failover |
 | `RATE_LIMIT` | `120` | requests per IP per minute |
+| `TRUST_PROXY` | unset | `1` if you run behind a reverse proxy that appends `X-Forwarded-For`; Render is detected |
 | `ENOKI_KEY` | unset | Enoki key; enables the gas-station routes (gas-only sponsor) |
 | `SPONSOR_DAILY_CAP` | `60` | max sponsored txs per sender per day |
 

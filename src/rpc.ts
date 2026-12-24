@@ -1,10 +1,11 @@
 /**
  * RPC failover over Sui **gRPC**. Wraps an ordered list of Sui fullnode gRPC
  * endpoints: each call tries the primary, and on a *transport* failure
- * (unavailable, deadline, network error) falls through to the next. A
- * deterministic gRPC status (NOT_FOUND, INVALID_ARGUMENT — a real protocol
+ * (unavailable, deadline, network error, access refused) falls through to the
+ * next. A deterministic gRPC status (INVALID_ARGUMENT — a real protocol
  * rejection) is NOT retried: every honest node answers the same, so failing
- * over would only hide the real reason.
+ * over would only hide the real reason. Digest lookups are the exception:
+ * "not found" may only mean that node is behind, so they ask every endpoint.
  *
  * Transport note: gRPC replaced JSON-RPC because Mysten retired the public
  * JSON-RPC endpoints on fullnode.*.sui.io (testnet week of 2026-07-06, mainnet
@@ -31,12 +32,20 @@ if (!Number.isFinite(CALL_TIMEOUT_MS) || CALL_TIMEOUT_MS <= 0) {
  * makes several calls; without this each one would wait out the timeout again. */
 const HUNG_COOLDOWN_MS = 30_000;
 
+/** Once one endpoint has answered a digest lookup with a miss, how long the
+ * others get to say they know it. Bounds what a hung backup costs a payment. */
+const LOOKUP_GRACE_MS = 2_000;
+
 /** gRPC statuses every honest node answers identically — a protocol rejection,
- * not a transport hiccup. Don't fail over on these. */
+ * not a transport hiccup. Don't fail over on these. PERMISSION_DENIED and
+ * UNAUTHENTICATED are not here: they are about our access to that one node. Nor
+ * is NOT_FOUND: outside a digest lookup it is what an HTTP 404 turns into. */
 const DETERMINISTIC = new Set([
-  "NOT_FOUND", "INVALID_ARGUMENT", "FAILED_PRECONDITION", "OUT_OF_RANGE",
-  "ALREADY_EXISTS", "PERMISSION_DENIED", "UNAUTHENTICATED",
+  "INVALID_ARGUMENT", "FAILED_PRECONDITION", "OUT_OF_RANGE", "ALREADY_EXISTS",
 ]);
+
+/** The node judged the transaction and said no, as opposed to not answering. */
+export class NodeRejected extends Error {}
 
 function grpcCode(err: any): string | undefined {
   const c = err?.code ?? err?.status;
@@ -48,16 +57,21 @@ function isDeterministic(err: any): boolean {
   const c = grpcCode(err);
   return c ? DETERMINISTIC.has(c) : false;
 }
-/** A tx-lookup MISS: the digest was never committed (or pruned from this
- * node's retention). Two real shapes, verified live: the fullnode answers
- * gRPC NOT_FOUND, and the SDK's own empty-response guard throws a plain
- * `Transaction <digest> not found` Error with no code (grpc/core.ts). Only
- * those — keyed to the digest we asked about — read as a miss. Anything else
- * (proxy 404, retired-method error) must NOT read as "not executed": that
- * would let the replay guard pass an already-settled payment. */
+/** Did a node judge the request, or did we never get an answer? A fullnode
+ * reports an expired transaction as INTERNAL, the code the transport also uses
+ * for a connection that failed; only a real answer carries response metadata. */
+function isVerdict(err: any): boolean {
+  return isDeterministic(err) || (grpcCode(err) === "INTERNAL" && Object.keys(err?.meta ?? {}).length > 0);
+}
+/** A tx-lookup MISS: the digest was never committed, not indexed yet, or pruned
+ * from this node's retention. The SDK throws the same `Transaction <digest> not
+ * found` Error for an empty response, a node's NOT_FOUND and an HTTP 404 from
+ * something in between, so look at the cause too: a node names the digest we
+ * asked about, a proxy's 404 doesn't. Anything else must NOT read as "not
+ * executed": that would let the replay guard pass an already-settled payment. */
 function isTxNotFound(err: any, digest: string): boolean {
-  if (grpcCode(err) === "NOT_FOUND") return true;
-  return err?.message === `Transaction ${digest} not found`;
+  if (err?.message !== `Transaction ${digest} not found`) return false;
+  return err.cause === undefined || String(err.cause?.message).includes(digest);
 }
 
 // --- adapters: gRPC TransactionResult -> the JSON-RPC shapes facilitator.ts reads ---
@@ -86,24 +100,34 @@ export class FailoverRpc {
   }
 
   /**
-   * Run `op` against each endpoint until one answers or a deterministic error
-   * stops us. Every attempt gets its own deadline; `op` must pass `signal` to
+   * One call to one endpoint, with its own deadline; `op` must pass `signal` to
    * the SDK call, which is the only per-call limit the SDK honours (it ignores
    * a `timeout` given to the client constructor).
    */
+  private async attempt<T>(i: number, op: (c: SuiGrpcClient, signal: AbortSignal) => Promise<T>): Promise<T> {
+    const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
+    try {
+      return await op(this.clients[i], signal);
+    } catch (err) {
+      if (signal.aborted) this.hungUntil[i] = Date.now() + HUNG_COOLDOWN_MS;
+      throw err;
+    }
+  }
+
+  /** Run `op` against each endpoint until one answers or a deterministic error
+   * stops us. */
   private async run<T>(op: (c: SuiGrpcClient, signal: AbortSignal) => Promise<T>): Promise<T> {
     const now = Date.now();
     const hung = (i: number) => Number(this.hungUntil[i] > now);
     const order = this.clients.map((_, i) => i).sort((a, b) => hung(a) - hung(b));
     let lastErr: unknown;
     for (const i of order) {
-      const signal = AbortSignal.timeout(CALL_TIMEOUT_MS);
       try {
-        return await op(this.clients[i], signal);
+        return await this.attempt(i, op);
       } catch (err) {
-        lastErr = err;
-        if (signal.aborted) this.hungUntil[i] = Date.now() + HUNG_COOLDOWN_MS;
-        if (isDeterministic(err) || i === order[order.length - 1]) throw err;
+        // Keep a node's verdict over a later endpoint's failure to answer.
+        if (!isVerdict(lastErr)) lastErr = err;
+        if (isDeterministic(err) || i === order[order.length - 1]) throw lastErr;
         console.warn(`rpc endpoint ${i} failed (${(err as any)?.message ?? err}); trying next`);
       }
     }
@@ -112,12 +136,17 @@ export class FailoverRpc {
 
   /**
    * Replay guard + idempotent-settle reconstruction. Returns the executed tx
-   * adapted to the JSON-RPC shape, or `null` if the digest was never committed
-   * (gRPC NOT_FOUND). A *transport* failure THROWS — the caller must fail
-   * closed, never read an unreachable node as "not executed".
+   * adapted to the JSON-RPC shape, or `null` if no endpoint knows the digest
+   * (gRPC NOT_FOUND). A *transport* failure on all of them THROWS — the caller
+   * must fail closed, never read an unreachable node as "not executed".
+   *
+   * Every endpoint is asked at once, because a miss is weak evidence: a
+   * fullnode answers NOT_FOUND until it has indexed the transaction. One that
+   * knows it wins. One that is down is passed over, so a broken backup can't
+   * sink a new payment.
    */
   async getTransactionBlock(input: { digest: string }): Promise<SuiTransactionBlockResponse | null> {
-    const r = await this.run(async (c, signal) => {
+    const lookup = async (c: SuiGrpcClient, signal: AbortSignal) => {
       try {
         return await c.getTransaction({
           digest: input.digest,
@@ -125,29 +154,53 @@ export class FailoverRpc {
           include: { balanceChanges: true, transaction: true },
         });
       } catch (err) {
-        // A miss is an answer, not a failure, and the usual one for a new
-        // payment. Settle it here: the SDK's plain Error has no code, so run()
-        // would fail over and a broken backup would sink every new payment.
+        // A miss is an answer, not a failure, and the usual one for a new payment.
         if (isTxNotFound(err, input.digest)) return null;
         throw err;
+      }
+    };
+    const all = this.clients.map((_, i) => i);
+    const awake = all.filter((i) => this.hungUntil[i] <= Date.now());
+    const ask = awake.length ? awake : all;
+    const r = await new Promise<Awaited<ReturnType<typeof lookup>>>((resolve, reject) => {
+      let left = ask.length;
+      let lastErr: unknown;
+      let grace: NodeJS.Timeout | undefined;
+      for (const i of ask) {
+        this.attempt(i, lookup).then((found) => {
+          if (found) { clearTimeout(grace); resolve(found); }
+          else grace ??= setTimeout(() => resolve(null), LOOKUP_GRACE_MS);
+        }, (err) => {
+          lastErr = err;
+          console.warn(`rpc endpoint ${i} failed a digest lookup (${err?.message ?? err})`);
+        }).then(() => {
+          if (--left > 0) return;
+          clearTimeout(grace);
+          if (grace) resolve(null); else reject(lastErr); // no-op if already resolved
+        });
       }
     });
     if (r === null) return null;
     const tx = txOf(r);
     return {
       digest: tx.digest,
+      timestampMs: tx.timestampMs,
       transaction: { data: { sender: tx.transaction?.sender } },
       effects: { status: statusOf(tx) },
       balanceChanges: balanceChangesOf(tx),
     } as unknown as SuiTransactionBlockResponse;
   }
 
+  /** Throws NodeRejected when a node refused to simulate the transaction, and
+   * the transport's own error when none could be asked. */
   async dryRunTransactionBlock(input: { transactionBlock: Uint8Array }): Promise<DryRunTransactionBlockResponse> {
     const r = await this.run((c, signal) => c.simulateTransaction({
       transaction: input.transactionBlock,
       signal,
       include: { balanceChanges: true, transaction: true },
-    }));
+    })).catch((err) => {
+      throw isVerdict(err) ? new NodeRejected(err?.message ?? String(err)) : err;
+    });
     const tx = txOf(r);
     return {
       input: { sender: tx.transaction?.sender },
@@ -156,22 +209,31 @@ export class FailoverRpc {
     } as unknown as DryRunTransactionBlockResponse;
   }
 
+  /** Throws NodeRejected when the only endpoint asked refused the transaction
+   * as invalid. If another was tried first it may have submitted it, so then the
+   * original error is thrown and the outcome stays unknown. */
   async executeTransactionBlock(input: { transactionBlock: Uint8Array; signature: string }): Promise<SuiTransactionBlockResponse> {
     // Re-broadcasting an already-executed gasless tx over gRPC returns CACHED
     // SUCCESS effects — no throw, no TransactionAlreadyExecuted (verified on
     // testnet gRPC, both include masks; x402 #2615). So execute does NOT
     // self-guard by erroring: settle()'s executed-first getTransactionBlock
-    // check is LOAD-BEARING — it dedups an already-committed digest before we
-    // call execute, so a replayed settle can't observe a fresh success and
-    // re-release the resource.
+    // check is LOAD-BEARING, and settle() also compares the transaction's own
+    // on-chain time (from waitForTransaction; this response carries none) with
+    // when the settle began, for a node that hadn't indexed it yet.
     // The same property makes failover safe here: if the first endpoint timed
     // out but did submit, the next one returns that same transaction's result.
-    const r = await this.run((c, signal) => c.executeTransaction({
-      transaction: input.transactionBlock,
-      signal,
-      signatures: [input.signature],
-      include: { balanceChanges: true },
-    }));
+    let attempts = 0;
+    const r = await this.run((c, signal) => {
+      attempts++;
+      return c.executeTransaction({
+        transaction: input.transactionBlock,
+        signal,
+        signatures: [input.signature],
+        include: { balanceChanges: true },
+      });
+    }).catch((err) => {
+      throw attempts === 1 && grpcCode(err) === "INVALID_ARGUMENT" ? new NodeRejected(err.message) : err;
+    });
     const tx = txOf(r);
     return {
       digest: tx.digest,
@@ -196,6 +258,6 @@ export class FailoverRpc {
   async waitForTransaction(input: { digest: string; timeout?: number }): Promise<SuiTransactionBlockResponse> {
     const r = await this.run((c, signal) => c.waitForTransaction({ digest: input.digest, timeout: input.timeout, signal }));
     const tx = txOf(r);
-    return { digest: tx.digest, effects: { status: statusOf(tx) } } as unknown as SuiTransactionBlockResponse;
+    return { digest: tx.digest, timestampMs: tx.timestampMs, effects: { status: statusOf(tx) } } as unknown as SuiTransactionBlockResponse;
   }
 }

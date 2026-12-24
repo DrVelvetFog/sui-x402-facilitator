@@ -26,9 +26,22 @@ facilitator that can steal funds).
   verifiable on any explorer. **Gate resource delivery on a successful
   `/settle`.**
 - Replay/double-spend: a payment's digest is deterministic from its bytes; an
-  already-executed payment is rejected at verify and deduped at settle (in-flight
-  cache + durable on-chain re-read), and Sui's own digest/coin-version uniqueness
-  is the ultimate guard.
+  already-executed payment is rejected at verify and deduped at settle, and Sui
+  itself moves the money at most once. Sui answers a repeated broadcast with the
+  original success, though, so settle has to recognise a repeat itself:
+  1. claims in memory, for as long as the process runs;
+  2. a digest lookup on every configured endpoint, where one that knows the
+     transaction outweighs any that don't;
+  3. the transaction's own on-chain time: one that executed more than 5 seconds
+     before this settle began is a repeat, even if every endpoint is behind.
+
+  **What this doesn't cover:** claims aren't shared or saved, so two processes
+  that settle the same payment within about 5 seconds of each other can both
+  report success (this includes the overlap while a new version is rolled out).
+  Run one process per deployment, and have the resource server refuse a
+  `transaction` digest it has already delivered for. Check 3 also needs the
+  host's clock to be right: one running more than 5 seconds fast would report
+  new payments as repeats.
 
 ## RPC trust (M2 — documented assumption)
 
@@ -57,6 +70,8 @@ free-gas faucet, bounded by:
 - per-sender daily cap (`SPONSOR_DAILY_CAP`, default 60),
 - a **global daily circuit breaker** (`SPONSOR_GLOBAL_DAILY_CAP`, default 1000).
 
+A request that ends up without gas is not counted against either.
+
 **Mainnet operating requirement:** size `SPONSOR_GLOBAL_DAILY_CAP × max-gas-per-tx
 ≤ the sponsor wallet's funded SUI`, and monitor the wallet balance. Sponsorship
 is disabled entirely unless `ENOKI_KEY` is set (env only, never in the repo), so
@@ -64,9 +79,9 @@ ordinary verify/settle stay key-free.
 
 ## Abuse hardening
 
-- Per-IP rate limit on all endpoints, keyed on the **trusted last
-  `x-forwarded-for` hop** (the platform-appended one) so a client can't bypass it
-  by spoofing the header.
+- Per-IP rate limit on all endpoints. Behind a proxy (Render, or
+  `TRUST_PROXY=1`) it is keyed on the **last `x-forwarded-for` hop**, the one the
+  proxy appended; otherwise the header is ignored and the socket address is used.
 - Request body cap (256 KB) and a per-payload transaction-bytes cap (120 KB).
 - Bounded caches (rate-limit buckets, sponsor counters, and the settle
   idempotency cache keyed on the 32-byte digest) evict oldest rather than

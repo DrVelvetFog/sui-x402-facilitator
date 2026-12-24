@@ -18,7 +18,7 @@ import { TransactionDataBuilder } from "@mysten/sui/transactions";
 import { verifyTransactionSignature } from "@mysten/sui/verify";
 import { fromBase64, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
 import { NETWORKS, networkById, type NetworkConfig } from "./config.js";
-import { FailoverRpc } from "./rpc.js";
+import { FailoverRpc, NodeRejected } from "./rpc.js";
 import { ERR, type PaymentRequirements, type SettleResponse, type VerifySettleRequest, type VerifyResponse } from "./x402.js";
 
 const clients = new Map<string, FailoverRpc>();
@@ -70,9 +70,8 @@ function checkStructure(body: VerifySettleRequest): { req: PaymentRequirements; 
   if (req.scheme !== "exact") throw new Invalid(ERR.unsupportedScheme);
   const net = networkById(req.network);
   if (!net) throw new Invalid(ERR.invalidNetwork);
-  let amount: bigint;
-  try { amount = BigInt(req.amount); } catch { throw new Invalid(ERR.invalidRequirements); }
-  if (amount <= 0n || typeof req.payTo !== "string" || typeof req.asset !== "string") {
+  // A positive integer string, exactly: BigInt() alone also takes " 1 ", "0x1", "+1" and 1.
+  if (typeof req.amount !== "string" || !/^[1-9][0-9]*$/.test(req.amount) || typeof req.payTo !== "string" || typeof req.asset !== "string") {
     throw new Invalid(ERR.invalidRequirements);
   }
   // The payload's `accepted` must be the requirements we're asked to enforce —
@@ -195,7 +194,10 @@ async function verifyCore(body: VerifySettleRequest, opts: { skipExecutedCheck?:
   try {
     dry = await client.dryRunTransactionBlock({ transactionBlock: txBytes });
   } catch (e: any) {
-    throw new Invalid(ERR.simulationFailed, payer, `dry run failed: ${e?.message ?? e}`);
+    // Only a node's refusal is about the payment. If no node could answer, let
+    // it surface as our error, so the buyer can tell that a retry may work.
+    if (!(e instanceof NodeRejected)) throw e;
+    throw new Invalid(ERR.simulationFailed, payer, `dry run failed: ${e.message}`);
   }
   if (dry.effects?.status?.status !== "success") {
     throw new Invalid(ERR.simulationFailed, payer, `simulation: ${dry.effects?.status?.error ?? dry.executionErrorSource ?? "failed"}`);
@@ -239,21 +241,42 @@ const settled = new Map<string, Claim>();
 // The resource server retries such a settle once (x402 #3214); if the tx has
 // landed by then, that one retry must get the success back, not
 // duplicate_settlement. Consumed on the first retry; expires like core's
-// in-memory PendingSettlementStore (5 minutes).
+// in-memory PendingSettlementStore (5 minutes). `since` is when the first of
+// those settles began, for executedBefore() below.
 const PENDING_TTL_MS = 5 * 60_000;
-const pendingSettles = new Map<string, number>();
-function takePending(key: string): boolean {
-  const at = pendingSettles.get(key);
-  if (at === undefined) return false;
+const pendingSettles = new Map<string, { at: number; since: number }>();
+function takePending(key: string): number | undefined {
+  const p = pendingSettles.get(key);
+  if (p === undefined) return undefined;
   pendingSettles.delete(key);
-  return Date.now() - at <= PENDING_TTL_MS;
+  return Date.now() - p.at <= PENDING_TTL_MS ? p.since : undefined;
 }
-function markPending(key: string): void {
-  pendingSettles.set(key, Date.now());
+function markPending(key: string, since: number): void {
+  pendingSettles.set(key, { at: Date.now(), since });
   if (pendingSettles.size > SETTLE_CACHE_MAX) {
     const oldest = pendingSettles.keys().next().value;
     if (oldest !== undefined && oldest !== key) pendingSettles.delete(oldest);
   }
+}
+
+/**
+ * Was this transaction already on-chain before our settle began?
+ *
+ * A node that hasn't indexed a transaction says "not found", then answers the
+ * broadcast with the original success (seen on testnet, for up to ~150 ms). The
+ * claims above catch that repeat, but they are gone after a restart. The
+ * transaction's own checkpoint time survives one, so a payment that executed
+ * before we were asked to settle it is a repeat, however fresh the node makes
+ * it look. The margin allows for clock differences between us and the chain;
+ * it also means a second process settling within it is NOT caught here.
+ */
+const CLOCK_MARGIN_MS = 5_000;
+function executedBefore(r: any, since: number): boolean {
+  if (r?.timestampMs === null || r?.timestampMs === undefined) {
+    console.warn(`settle: no on-chain time for ${r?.digest}, cannot rule out a repeat`);
+    return false;
+  }
+  return Number(r.timestampMs) < since - CLOCK_MARGIN_MS;
 }
 
 export async function settle(body: VerifySettleRequest): Promise<SettleResponse> {
@@ -296,11 +319,15 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
   // (and its payer). A submit that threw may have reached a validator anyway.
   let broadcastDigest = "";
   let broadcastPayer = "";
-  // Set when a broadcast's outcome could not be determined even by digest
-  // lookup — the one failure whose claim must be released (spec failure path).
-  let outcomeUnknown = false;
+  // Set when a broadcast didn't settle the payment as far as we know: refused,
+  // or its outcome could not be determined even by digest lookup. The claim is
+  // then released (spec failure path).
+  let release = false;
   const run = (async (): Promise<SettleResponse> => {
-    const retryOfPending = key !== undefined && takePending(key);
+    const pendingSince = key === undefined ? undefined : takePending(key);
+    const since = pendingSince ?? Date.now();
+    const duplicate = (res: SettleResponse): SettleResponse =>
+      ({ success: false, errorReason: ERR.duplicateSettlement, ...(res.payer ? { payer: res.payer } : {}), transaction: res.transaction, network });
     try {
       const { req, net, txBytes } = checkStructure(body);
       const client = rpc(net);
@@ -314,7 +341,7 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
       // the payment already on-chain and gets the original outcome back
       // instead of an error — reconstructed from execution truth.
       const digest = TransactionDataBuilder.getDigestFromBytes(txBytes);
-      // null = not yet on-chain (gRPC NOT_FOUND); a transport error THROWS to
+      // null = no node knows it (gRPC NOT_FOUND); a transport error THROWS to
       // the outer catch (fail closed) rather than reading as "no prior" and
       // risking a double broadcast.
       const prior = await client.getTransactionBlock({ digest });
@@ -323,12 +350,10 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
         const res = executedResult(prior, req, net.id);
         // Already settled successfully = duplicate_settlement (spec step 3),
         // except for the one retry of a settle we answered settlement_pending:
-        // that retry reconciles to the real outcome. An on-chain failure
-        // reports as what it is.
-        if (res.success && !retryOfPending) {
-          return { success: false, errorReason: ERR.duplicateSettlement, ...(res.payer ? { payer: res.payer } : {}), transaction: res.transaction, network: net.id };
-        }
-        return res;
+        // that retry reconciles to the real outcome, unless the payment was
+        // already on-chain when that settle began. An on-chain failure reports
+        // as what it is.
+        return res.success && (pendingSince === undefined || executedBefore(prior, since)) ? duplicate(res) : res;
       }
 
       // Re-verify immediately before broadcast — the verify→settle gap.
@@ -348,7 +373,7 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
         transactionBlock: txBytes,
         signature,
       });
-      await client.waitForTransaction({ digest: r.digest, timeout: req.maxTimeoutSeconds > 0 ? req.maxTimeoutSeconds * 1000 : 60_000 });
+      const final = await client.waitForTransaction({ digest: r.digest, timeout: req.maxTimeoutSeconds > 0 ? req.maxTimeoutSeconds * 1000 : 60_000 });
       if (r.effects?.status?.status !== "success") {
         console.log(`settle failed on-chain ${r.digest}: ${r.effects?.status?.error}`);
         return { success: false, errorReason: ERR.transactionFailed, payer, transaction: r.digest, network: net.id };
@@ -359,6 +384,10 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
       if (received === null || received !== BigInt(req.amount)) {
         console.error(`settle ${r.digest}: executed but payTo received ${received ?? "nothing"}, require exactly ${req.amount}`);
         return { success: false, errorReason: ERR.settlementMismatch, payer, transaction: r.digest, network: net.id };
+      }
+      if (executedBefore(final, since)) {
+        console.log(`settle: ${r.digest} was on-chain before this settle began`);
+        return duplicate({ success: true, payer, transaction: r.digest, network: net.id });
       }
       console.log(`settled ${r.digest}: ${payer.slice(0, 10)}… paid ${received} ${req.asset.split("::").pop()} on ${net.id}`);
       return { success: true, payer, transaction: r.digest, network: net.id, amount: received.toString() };
@@ -373,17 +402,28 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
         // report what actually happened (spec settlement, failure path).
         try {
           const found = await rpc(networkById(network)!).getTransactionBlock({ digest: broadcastDigest });
-          if (found) return executedResult(found, body.paymentRequirements, network);
+          if (found) {
+            const res = executedResult(found, body.paymentRequirements, network);
+            return res.success && executedBefore(found, since) ? duplicate(res) : res;
+          }
         } catch { /* fall through to settlement_pending */ }
+        release = true;
+        // The node refused the transaction as invalid, so there is nothing to
+        // wait for. A retry of a pending settle stays pending: its first
+        // broadcast may still land.
+        if (e instanceof NodeRejected && pendingSince === undefined) {
+          return { success: false, errorReason: ERR.transactionFailed, ...(broadcastPayer ? { payer: broadcastPayer } : {}), transaction: broadcastDigest, network };
+        }
         // Still not established, and the transaction may yet execute, so report
         // settlement_pending with the digest: the x402 resource server then
         // retries settle once with the same signed bytes (#3214), matching
         // @x402/sui (#3082) and the EVM/SVM mechanisms. The claim is released
         // below so that retry rebuilds the outcome from chain.
-        outcomeUnknown = true;
-        if (key !== undefined) markPending(key);
+        if (key !== undefined) markPending(key, since);
         return { success: false, errorReason: ERR.settlementPending, ...(broadcastPayer ? { payer: broadcastPayer } : {}), transaction: broadcastDigest, network };
       }
+      // Nothing was broadcast this time, so a pending settle is still pending.
+      if (key !== undefined && pendingSince !== undefined) markPending(key, since);
       return { success: false, errorReason: ERR.unexpectedSettle, transaction: "", network };
     }
   })();
@@ -399,9 +439,9 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
   claim.done = true;
   // A rejection that never broadcast isn't a settlement — let the client fix
   // the payment and retry with the same bytes (e.g. after topping up gas).
-  // An unknown outcome isn't final either: releasing the claim lets a retry
-  // rebuild the result from chain (the durable getTransactionBlock path).
-  if (!result.success && (result.transaction === "" || outcomeUnknown)) {
+  // A refused or unknown outcome isn't final either: releasing the claim lets a
+  // retry rebuild the result from chain (the durable getTransactionBlock path).
+  if (!result.success && (result.transaction === "" || release)) {
     settled.delete(key);
   }
   return result;
