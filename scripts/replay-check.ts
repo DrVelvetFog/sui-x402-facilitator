@@ -76,6 +76,7 @@ async function node(mode: Mode = "ok"): Promise<Node> {
 }
 
 let copies = 0;
+process.env.STARTUP_HOLD_MS = "0"; // read by each copy as it loads; 11 and 12 use the default
 async function facilitator(...nodes: Node[]): Promise<{ verify: any; settle: any }> {
   const { NETWORKS } = await import("../src/config.js");
   NETWORKS[0].rpcUrls = nodes.map((x) => x.url);
@@ -214,6 +215,36 @@ for (const amount of [" 10000 ", "+10000", "010000", "0x2710", 10000, "0", "-1",
   const f = await facilitator(await node());
   const v = await f.verify(p.body), s = await f.settle(p.body);
   check(`amount ${JSON.stringify(amount)} refused`, v.invalidReason === "invalid_payment_requirements" && s.errorReason === "invalid_payment_requirements", { v, s });
+}
+
+// 11. A deploy: the old process and the new one get the same payment.
+{
+  const nodes = await Promise.all([node(), node(), node(), node()]);
+  const [p, q, r] = [await payment(), await payment(), await payment()];
+  const old = await facilitator(nodes[0]);
+  const noHold = await facilitator(nodes[1]);
+  delete process.env.STARTUP_HOLD_MS;
+  const behind = await facilitator(nodes[2]);
+  const [a, b] = await Promise.all([old.settle(p.body), noHold.settle(p.body)]);
+  check("without the hold, both report success (what it is for)", a.success && b.success, { a, b });
+
+  const t = Date.now();
+  const [c, d, dAgain, fresh] = await Promise.all([
+    old.settle(q.body), behind.settle(q.body), behind.settle(q.body), behind.settle(r.body),
+  ]);
+  const ms = Date.now() - t;
+  check("same moment, new process's node is behind: one success", c.success === true && isDup(d, q.digest), { c, d });
+  check("a second request during the hold is a duplicate too", isDup(dAgain, q.digest), dAgain);
+  check("a new payment during the hold still settles", fresh.success === true, fresh);
+  check("the hold is about 6 seconds", ms >= 6_000 && ms < 8_000, ms);
+
+  // 12. Once a process has been up for a minute it settles at once.
+  const now = Date.now;
+  Date.now = () => now() - 61_000;
+  const warm = await facilitator(nodes[3]);
+  Date.now = now;
+  const s = await payment(), t2 = Date.now(), done = await warm.settle(s.body);
+  check("after the first minute there is no hold", done.success === true && Date.now() - t2 < 2_000, { done, ms: Date.now() - t2 });
 }
 
 console.log(failed ? `\n${failed} FAILED` : "\nall passed");

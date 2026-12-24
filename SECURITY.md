@@ -33,13 +33,18 @@ facilitator that can steal funds).
   2. a digest lookup on every configured endpoint, where one that knows the
      transaction outweighs any that don't;
   3. the transaction's own on-chain time: one that executed more than 5 seconds
-     before this settle began is a repeat, even if every endpoint is behind.
+     before this settle began is a repeat, even if every endpoint is behind;
+  4. a hold at startup: for its first minute a process waits 6 seconds before
+     checks 2 and 3, so a payment the previous process settled while a new
+     version was rolling out is old enough to be recognised.
 
   **What this doesn't cover:** claims aren't shared or saved, so two processes
-  that settle the same payment within about 5 seconds of each other can both
-  report success (this includes the overlap while a new version is rolled out).
-  Run one process per deployment, and have the resource server refuse a
-  `transaction` digest it has already delivered for. Check 3 also needs the
+  kept running side by side can both report success for a payment they settle
+  within about 5 seconds of each other. So can a rollout, if the old process is
+  held up by a slow endpoint for longer than the hold. Run one process per
+  deployment; running several needs a shared claim store, which this doesn't
+  have. Either way, have the resource server refuse a `transaction` digest it
+  has already delivered for. Check 3 also needs the
   host's clock to be right: one running more than 5 seconds fast would report
   new payments as repeats.
 

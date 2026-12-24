@@ -268,7 +268,8 @@ function markPending(key: string, since: number): void {
  * transaction's own checkpoint time survives one, so a payment that executed
  * before we were asked to settle it is a repeat, however fresh the node makes
  * it look. The margin allows for clock differences between us and the chain;
- * it also means a second process settling within it is NOT caught here.
+ * it also means a second process settling within it is NOT caught here, which
+ * is what the startup hold below is for.
  */
 const CLOCK_MARGIN_MS = 5_000;
 function executedBefore(r: any, since: number): boolean {
@@ -278,6 +279,20 @@ function executedBefore(r: any, since: number): boolean {
   }
   return Number(r.timestampMs) < since - CLOCK_MARGIN_MS;
 }
+
+/**
+ * A deploy or restart overlaps two processes: the old one may have just settled
+ * a payment that is then presented to the new one, which has no claim for it.
+ * So for its first minute a process holds each settle a little longer than the
+ * margin before looking at the chain. By then the old one's payment is indexed,
+ * or old enough for executedBefore() to recognise. STARTUP_HOLD_MS=0 turns it off.
+ */
+const STARTUP_HOLD_MS = Number(process.env.STARTUP_HOLD_MS ?? CLOCK_MARGIN_MS + 1_000);
+if (!Number.isFinite(STARTUP_HOLD_MS) || STARTUP_HOLD_MS < 0) {
+  throw new Error("STARTUP_HOLD_MS must be zero or a positive number");
+}
+const STARTUP_WINDOW_MS = 60_000;
+const startedAt = Date.now();
 
 export async function settle(body: VerifySettleRequest): Promise<SettleResponse> {
   const network = body?.paymentRequirements?.network ?? "";
@@ -325,7 +340,7 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
   let release = false;
   const run = (async (): Promise<SettleResponse> => {
     const pendingSince = key === undefined ? undefined : takePending(key);
-    const since = pendingSince ?? Date.now();
+    let since = pendingSince ?? Date.now();
     const duplicate = (res: SettleResponse): SettleResponse =>
       ({ success: false, errorReason: ERR.duplicateSettlement, ...(res.payer ? { payer: res.payer } : {}), transaction: res.transaction, network });
     try {
@@ -336,6 +351,12 @@ export async function settle(body: VerifySettleRequest): Promise<SettleResponse>
       // is refused without costing a digest lookup. Anything already on-chain
       // decodes, so the idempotent retry below is unaffected.
       try { TransactionDataBuilder.fromBytes(txBytes); } catch { throw new Invalid(ERR.txUndecodable); }
+
+      // A retry of our own pending settle isn't the old process's payment.
+      if (STARTUP_HOLD_MS > 0 && pendingSince === undefined && Date.now() - startedAt < STARTUP_WINDOW_MS) {
+        await new Promise((r) => setTimeout(r, STARTUP_HOLD_MS));
+        since = Date.now();
+      }
 
       // Durable idempotency: a settle retry after a restart (cache gone) finds
       // the payment already on-chain and gets the original outcome back

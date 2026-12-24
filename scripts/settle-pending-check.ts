@@ -18,8 +18,10 @@
 import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction, TransactionDataBuilder } from "@mysten/sui/transactions";
 import { toBase64 } from "@mysten/sui/utils";
-import { settle } from "../src/facilitator.js";
 import { FailoverRpc } from "../src/rpc.js";
+
+process.env.STARTUP_HOLD_MS = "0"; // read when facilitator.ts loads
+const { settle } = await import("../src/facilitator.js");
 
 const NETWORK = "sui:testnet";
 const SUI = "0x2::sui::SUI";

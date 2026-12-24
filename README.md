@@ -148,9 +148,8 @@ list** (first = primary). Calls retry across endpoints on transport failures
 (network error, timeout, 5xx, 429, access refused) but not on deterministic
 protocol errors — an honest node returns the same answer everywhere. Digest
 lookups ask every endpoint, since "not found" may only mean that one is behind.
-Defaults are
-official fullnodes only: verification trusts the RPC's answers, so only add
-endpoints you trust.
+Defaults are official fullnodes only: verification trusts the RPC's answers, so
+only add endpoints you trust.
 
 ## Outside testing
 
@@ -173,6 +172,7 @@ suite, plus Optitransfer's own fault-injection cases on `/verify` and
 | `SUI_TESTNET_RPC` | `https://fullnode.testnet.sui.io:443` | comma-separated failover list |
 | `SUI_MAINNET_RPC` | `https://fullnode.mainnet.sui.io:443` | comma-separated failover list |
 | `RPC_TIMEOUT_MS` | `20000` | per-call timeout before failover |
+| `STARTUP_HOLD_MS` | `6000` | wait before each settle in a process's first minute, so a rollout can't settle one payment twice; `0` turns it off (handy for local runs) |
 | `RATE_LIMIT` | `120` | requests per IP per minute |
 | `TRUST_PROXY` | unset | `1` if you run behind a reverse proxy that appends `X-Forwarded-For`; Render is detected |
 | `ENOKI_KEY` | unset | Enoki key; enables the gas-station routes (gas-only sponsor) |
