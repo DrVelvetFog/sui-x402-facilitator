@@ -154,6 +154,11 @@ endpoints you trust.
 
 ## Outside testing
 
+[![Tested with x402-conformance · Optitransfer](https://atsp-protocol.github.io/x402-conformance/badge/sui-facilitator-uig-studios.svg)](https://atsp-protocol.github.io/x402-conformance/matrix/#sui-facilitator-uig-studios) Conformance tested by [Optitransfer/x402-conformance](https://atsp-protocol.github.io/x402-conformance/matrix/#sui-facilitator-uig-studios)
+
+The listed run covers version `0.1.0+f382028` on `sui:testnet`, without a
+payment. It isn't a certification.
+
 Checked in December 2026 by Ryan Gillespie, Optitransfer: `GET /supported`
 with the [x402-conformance](https://github.com/atsp-protocol/x402-conformance)
 suite, plus Optitransfer's own fault-injection cases on `/verify` and
