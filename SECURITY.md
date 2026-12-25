@@ -17,9 +17,11 @@ facilitator that can steal funds).
 
 ## verify vs. settle — the integrator contract
 
-- **`/verify` is advisory.** It is a single dry-run + signature + balance-change
-  check. A resource server may use it to pre-screen a payment, but **must not
-  release the paid resource on `/verify` alone.**
+- **`/verify` is advisory.** It checks the signature, a dry run, the balance
+  change, and that the coins are unspent at that moment. The buyer can sign two
+  payments with the same coins, and both pass until one settles. A resource
+  server may use it to pre-screen a payment, but **must not release the paid
+  resource on `/verify` alone.**
 - **`/settle` is authoritative.** It broadcasts the transaction, waits for
   finality, and re-asserts `payTo`'s actual received amount from on-chain
   execution effects. The returned `transaction` digest is real and independently

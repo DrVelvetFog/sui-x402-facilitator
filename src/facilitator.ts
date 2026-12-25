@@ -117,7 +117,8 @@ function checkExpiration(data: any, sender: string): { minEpoch: bigint; maxEpoc
 /**
  * Full verification per the scheme spec (#3081 rebase), steps in spec order:
  * envelope → decode → sender → signature → nonce → expiration → not already
- * executed → dry-run unchanged → effects credit payTo with EXACTLY `amount`.
+ * executed → dry-run unchanged → effects credit payTo with EXACTLY `amount` →
+ * (verify only) every coin it uses is still unspent.
  * Returns the payer and the epoch window for settle's recheck.
  */
 async function verifyCore(body: VerifySettleRequest, opts: { skipExecutedCheck?: boolean } = {}): Promise<{ payer: string; received: bigint; net: NetworkConfig; txBytes: Uint8Array; signature: string; req: PaymentRequirements; minEpoch: bigint; maxEpoch: bigint }> {
@@ -208,6 +209,20 @@ async function verifyCore(body: VerifySettleRequest, opts: { skipExecutedCheck?:
   const received = receivedBy(dry.balanceChanges, req.payTo, req.asset);
   if (received === null || received !== BigInt(req.amount)) {
     throw new Invalid(ERR.transferMismatch, payer, `payTo credited ${received ?? "nothing"}, require exactly ${req.amount}`);
+  }
+
+  // The simulation loads each coin at the version that was signed, so it still
+  // passes when another transaction has spent that coin since. Settle doesn't
+  // need this: the broadcast itself is refused, and on a retry the transaction
+  // that moved the coins may be this very payment.
+  if (!opts.skipExecutedCheck) {
+    const signed: any[] = [...(data.gasData?.payment ?? [])];
+    for (const input of data.inputs ?? []) {
+      const ref = input?.Object?.ImmOrOwnedObject ?? input?.Object?.Receiving;
+      if (ref) signed.push(ref);
+    }
+    const spent = await client.findSpent(signed);
+    if (spent) throw new Invalid(ERR.simulationFailed, payer, `coin ${spent} was already spent`);
   }
   return { payer, received, net, txBytes, signature, req, minEpoch, maxEpoch };
 }

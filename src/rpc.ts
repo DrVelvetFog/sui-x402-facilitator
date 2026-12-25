@@ -15,9 +15,10 @@
  * `input.sender` / `transaction.data.sender`), so verify/settle stay
  * transport-agnostic.
  *
- * Only the four methods the facilitator uses are exposed. A per-call timeout
+ * Only the methods the facilitator uses are exposed. A per-call timeout
  * turns a hung endpoint into a fast failover instead of a stuck settle.
  */
+import type { ObjectError } from "@mysten/sui/client";
 import { SuiGrpcClient } from "@mysten/sui/grpc";
 import type {
   DryRunTransactionBlockResponse, SuiTransactionBlockResponse,
@@ -35,6 +36,9 @@ const HUNG_COOLDOWN_MS = 30_000;
 /** Once one endpoint has answered a digest lookup with a miss, how long the
  * others get to say they know it. Bounds what a hung backup costs a payment. */
 const LOOKUP_GRACE_MS = 2_000;
+
+/** How long to wait before looking again for a coin a node doesn't know. */
+const MISSING_COIN_RETRY_MS = 1_000;
 
 /** gRPC statuses every honest node answers identically — a protocol rejection,
  * not a transport hiccup. Don't fail over on these. PERMISSION_DENIED and
@@ -207,6 +211,32 @@ export class FailoverRpc {
       effects: { status: statusOf(tx) },
       balanceChanges: balanceChangesOf(tx),
     } as unknown as DryRunTransactionBlockResponse;
+  }
+
+  /**
+   * The first of these exact object versions that can't be used any more, or
+   * undefined. Only a newer version proves that: a node that is behind shows an
+   * older one, or nothing for a coin created moments ago, so a missing coin
+   * gets a second look before it counts as gone.
+   */
+  async findSpent(refs: { objectId: string; version: string }[]): Promise<string | undefined> {
+    let left = refs;
+    for (let look = 0; look < 2 && left.length > 0; look++) {
+      if (look > 0) await new Promise((r) => setTimeout(r, MISSING_COIN_RETRY_MS));
+      const asked = left;
+      const objects = await this.run(async (c, signal) => {
+        const r = await c.getObjects({ objectIds: asked.map((o) => o.objectId), signal });
+        for (const o of r.objects) if (o instanceof Error && (o as ObjectError).reason === "unknown") throw o;
+        return r.objects;
+      });
+      const moved = asked.find((ref, i) => {
+        const now = objects[i];
+        return !(now instanceof Error) && BigInt(now.version) > BigInt(ref.version);
+      });
+      if (moved) return moved.objectId;
+      left = asked.filter((_, i) => objects[i] instanceof Error);
+    }
+    return left[0]?.objectId;
   }
 
   /** Throws NodeRejected when the only endpoint asked refused the transaction

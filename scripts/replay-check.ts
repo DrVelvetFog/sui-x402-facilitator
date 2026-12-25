@@ -66,6 +66,11 @@ async function node(mode: Mode = "ok"): Promise<Node> {
       if (n.mode === "drops") return req.socket.destroy(); // it landed, but we never hear
       return reply(GrpcTypes.ExecuteTransactionResponse.toBinary(GrpcTypes.ExecuteTransactionResponse.create({ transaction: executed(d, false) })));
     }
+    if (method === "BatchGetObjects") { // every coin is still at the version payment() signs
+      const objects = GrpcTypes.BatchGetObjectsRequest.fromBinary(msg).requests.map(({ objectId }) =>
+        ({ result: { oneofKind: "object" as const, object: { objectId, version: 1n, digest: DIGEST, objectType: "0x2::coin::Coin<0x2::sui::SUI>", owner: { kind: 1, address: payer.toSuiAddress() } } } }));
+      return reply(GrpcTypes.BatchGetObjectsResponse.toBinary(GrpcTypes.BatchGetObjectsResponse.create({ objects })));
+    }
     const d = GrpcTypes.GetTransactionRequest.fromBinary(msg).digest!;
     if (!n.indexed.has(d)) return fail(5, `Transaction ${d} not found`);
     reply(GrpcTypes.GetTransactionResponse.toBinary(GrpcTypes.GetTransactionResponse.create({ transaction: executed(d, n.mode !== "no-time") })));

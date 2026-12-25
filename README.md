@@ -142,13 +142,18 @@ the x402 foundation.
    looked up on-chain; an already-executed payment is rejected. Simulation alone
    can't catch this, since a spent payment can still simulate cleanly.
 6. Simulation of the signed bytes, unchanged: catches what execution would
-   reject (bad gas, consumed coins, expired tx).
+   reject (bad gas, expired tx).
 7. Balance assertion: the simulated balance changes must credit `payTo` with
    **exactly** `amount` of `asset`. Overpayment is refused too.
+8. Unspent coins (`/verify` only): each coin the transaction uses is looked up,
+   because a simulation still passes after another transaction has spent it. The
+   broadcast itself refuses such a payment at `/settle`.
 
-Settlement re-runs these checks immediately before broadcast (coins can be
-consumed between the two calls), then re-asserts the balance change from
-**execution** results, not the simulation.
+**Deliver only after `/settle` succeeds.** `/verify` says a payment looks good
+right now; the buyer can still spend the same coins elsewhere a moment later.
+
+Settlement re-runs checks 1 to 7 immediately before broadcast, then re-asserts
+the balance change from **execution** results, not the simulation.
 
 ### Idempotency
 
@@ -192,6 +197,9 @@ These run offline, against stand-in nodes: `tsx scripts/replay-check.ts` (one
 payment can't succeed twice, including after a restart), `routes-check.ts`,
 `rpc-timeout-check.ts`, `settle-pending-check.ts` and `shop-check.ts` (the example
 shop delivers once per payment).
+
+`tsx scripts/spent-coin-check.ts` checks on testnet that `/verify` refuses a
+payment whose coins were spent by another transaction.
 
 With `ENOKI_KEY` set (in `.env`), the gas station has its own tests:
 `tsx scripts/enoki-test.ts` (one-call sponsorship probe) and
