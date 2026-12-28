@@ -33,13 +33,13 @@ if (process.env.ROUTES_CHECK_CHILD) {
     const { RENDER, TRUST_PROXY, ENOKI_KEY, ...clean } = process.env;
     const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url)], { env: { ...clean, ROUTES_CHECK_CHILD: "1", ...env }, stdio: ["ignore", "pipe", "inherit"] });
     const port = await new Promise<string>((r) => child.stdout.on("data", (d) => { const m = /port (\d+)/.exec(String(d)); if (m) r(m[1]); }));
-    const post = async (path: string, body: unknown, xff?: string) => (await fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: xff ? { "x-forwarded-for": xff } : {}, body: JSON.stringify(body) })).status;
+    const post = async (path: string, body: unknown, xff?: string, cf?: string) => (await fetch(`http://127.0.0.1:${port}${path}`, { method: "POST", headers: { ...(xff && { "x-forwarded-for": xff }), ...(cf && { "cf-connecting-ip": cf }) }, body: JSON.stringify(body) })).status;
     return { post, stop: () => child.kill() };
   };
-  const rotate = async (env: Record<string, string>, xff: (i: number) => string) => {
+  const rotate = async (env: Record<string, string>, xff: (i: number) => string, cf?: (i: number) => string) => {
     const s = await start({ RATE_LIMIT: "3", ...env });
     const codes: number[] = [];
-    for (let i = 0; i < 6; i++) codes.push(await s.post("/verify", {}, xff(i)));
+    for (let i = 0; i < 6; i++) codes.push(await s.post("/verify", {}, xff(i), cf?.(i)));
     s.stop();
     return codes.filter((c) => c === 429).length;
   };
@@ -55,17 +55,23 @@ if (process.env.ROUTES_CHECK_CHILD) {
     s.stop();
     return { long, short, refused, a, aLong, aAgain, b, c };
   };
-  const [direct, render, flagged, sameClient, g] = await Promise.all([
+  const [direct, render, flagged, sameClient, cfMany, cfOne, cfElsewhere, g] = await Promise.all([
     rotate({}, (i) => `10.0.0.${i}`),
     rotate({ RENDER: "true" }, (i) => `10.0.0.${i}`),
     rotate({ TRUST_PROXY: "1" }, (i) => `10.0.0.${i}`),
     rotate({ RENDER: "true" }, (i) => `10.0.0.${i}, 9.9.9.9`),
+    rotate({ RENDER: "true" }, () => "10.0.0.1", (i) => `203.0.113.${i}`),
+    rotate({ RENDER: "true" }, (i) => `10.0.0.${i}`, () => "203.0.113.1"),
+    rotate({ TRUST_PROXY: "1" }, () => "10.0.0.1", (i) => `203.0.113.${i}`),
     caps(),
   ]);
   check("no proxy: changing X-Forwarded-For doesn't dodge the limit", direct === 3, direct);
   check("on Render: each client address has its own limit", render === 0, render);
   check("TRUST_PROXY=1: the same", flagged === 0, flagged);
   check("on Render: only the last hop counts", sameClient === 3, sameClient);
+  check("on Render: callers behind the same last hop each have their own limit", cfMany === 0, cfMany);
+  check("on Render: one caller through many proxies has one limit", cfOne === 3, cfOne);
+  check("not on Render: CF-Connecting-IP doesn't dodge the limit", cfElsewhere === 3, cfElsewhere);
   check("gas station: a sender that isn't an address is refused", g.long === 400 && g.short === 400, g);
   check("gas station: requests that got no gas don't use up the total", g.refused.every((c) => c === 502) && g.a === 200, g);
   check("gas station: one address, however written, has one cap", g.aLong === 200 && g.aAgain === 429, g);
