@@ -22,7 +22,7 @@ curl -i https://sui-facilitator.onrender.com/signal/whales
 ```
 
 returns `402 Payment Required` with a base64 `PAYMENT-REQUIRED` header
-($0.01 testnet USDC per call). Retry with a `PAYMENT-SIGNATURE` header carrying
+($0.01 USDC per call, real money on Sui mainnet). Retry with a `PAYMENT-SIGNATURE` header carrying
 a signed Sui payment and you get the data plus a `PAYMENT-RESPONSE` settlement
 digest — an agent buying an API call on Sui rails.
 
