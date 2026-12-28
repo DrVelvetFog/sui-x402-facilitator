@@ -192,6 +192,19 @@ for (const mode of ["ok", "down", "denied", "http404"] as Mode[]) {
   const later = await f.settle(p.body);
   check("and a later try is judged afresh", later.success === true, later);
 
+  // Unless an earlier try is still in doubt: that one may have landed.
+  const doubtful = await node("drops");
+  const d = await payment();
+  const h = await facilitator(doubtful);
+  const lost = await h.settle(d.body);
+  doubtful.mode = "refuses";
+  const refused = [await h.settle(d.body), await h.settle(d.body)];
+  doubtful.mode = "ok"; doubtful.indexed.add(d.digest);
+  const landed = await h.settle(d.body), repeat = await h.settle(d.body);
+  check("refused while an earlier try is in doubt: stays pending, then success once",
+    [lost, ...refused].every((r) => r.errorReason === "settlement_pending" && r.transaction === d.digest) && landed.success === true && isDup(repeat, d.digest),
+    { lost, refused, landed, repeat });
+
   const q = await payment();
   const expired = await (await facilitator(await node("expired"), await node("down"))).verify(q.body);
   check("node says expired: simulation_failed", expired.invalidReason?.endsWith("simulation_failed"), expired);
