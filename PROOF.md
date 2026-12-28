@@ -33,7 +33,16 @@ The same day, also through the live service, four ways to pay $0.01:
 
 All `/verify` → `/settle`; payer and payee are both our own test wallets.
 
-## Production — live service (testnet demo)
+2026-12-28, a full purchase from the live paid API, `GET /signal/whales`
+(402 → signed payment → data and receipt):
+
+| the payer spent | `payTo` received | digest |
+|---|---|---|
+| 0.01 USDC, no gas and no SUI | 0.01 USDC | [`5craAWWwnskNeAzydMDeFtqAszD1gewHw74Wj4EQR1DD`](https://suivision.xyz/txblock/5craAWWwnskNeAzydMDeFtqAszD1gewHw74Wj4EQR1DD) |
+
+Payer and payee are our own wallets here too.
+
+## Production — first testnet payment
 
 **The facilitator is live at https://sui-facilitator.onrender.com**
 (`GET /supported` advertises `sui:testnet` / `exact`). First payment through
