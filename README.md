@@ -73,6 +73,73 @@ from [Circle's faucet](https://faucet.circle.com), choosing Sui as the network,
 and run it again after a minute or two. It needs no SUI: the payment is gas-free.
 It won't pay more than 0.02 USDC unless you raise `MAX_AMOUNT`.
 
+## Add Sui to your Base shop
+
+Already selling on Base with the official x402 packages? Keep your Base
+facilitator and add this one beside it. Buyers then see both prices and pay on
+whichever chain they use.
+
+```sh
+npm install @mysten-incubation/x402-sui@0.1.0 @mysten/sui@^2.38.0
+```
+
+For a new shop, also install the rest. `@x402/hono` needs Hono 4:
+
+```sh
+npm install @x402/core @x402/evm @x402/hono hono@4 @hono/node-server
+```
+
+A whole shop on testnet, with the Sui lines marked. Save it as `shop.mjs`:
+
+```js
+import { serve } from "@hono/node-server";
+import { ExactSuiScheme } from "@mysten-incubation/x402-sui/exact/server"; // Sui
+import { HTTPFacilitatorClient, x402ResourceServer } from "@x402/core/server";
+import { ExactEvmScheme } from "@x402/evm/exact/server";
+import { paymentMiddleware } from "@x402/hono";
+import { Hono } from "hono";
+
+const base = new HTTPFacilitatorClient({ url: "https://facilitator.payai.network" }); // or your own
+const sui = new HTTPFacilitatorClient({ url: "https://sui-facilitator.onrender.com" }); // Sui
+
+const server = new x402ResourceServer([base, sui])
+  .register("eip155:84532", new ExactEvmScheme())
+  .register("sui:testnet", new ExactSuiScheme()); // Sui
+
+const app = new Hono();
+app.use(paymentMiddleware({
+  "GET /report": {
+    description: "One report",
+    accepts: [
+      { scheme: "exact", network: "eip155:84532", price: "$0.01", payTo: process.env.BASE_PAY_TO },
+      { scheme: "exact", network: "sui:testnet", price: "$0.01", payTo: process.env.SUI_PAY_TO }, // Sui
+    ],
+  },
+}, server));
+app.get("/report", (c) => c.json({ report: "Your paid content goes here." }));
+
+serve({ fetch: app.fetch, port: 4500 });
+```
+
+```sh
+BASE_PAY_TO=0x<your Base address> SUI_PAY_TO=0x<your Sui address> node shop.mjs
+```
+
+To test the Sui side, run this repo's [`examples/buyer.mjs`](examples/buyer.mjs)
+against `http://localhost:4500/report`, as described above. For real money, use
+`sui:mainnet`, and your own Base network and facilitator.
+
+- **Charge at least $0.01 on Sui.** Below that, mainnet buyers need SUI for gas.
+- **Lost answers aren't saved.** A buyer who pays and loses the connection can't
+  collect the answer by resending the payment. `examples/shop.mjs` handles that;
+  this short version doesn't.
+- **Mysten's Sui package is temporary.** It will be replaced by `@x402/sui` once
+  that is published, so expect to change the import.
+
+Tested on 2026-12-28: one shop sold on both Base Sepolia and Sui testnet. On Sui
+mainnet, a real 0.01 USDC purchase went through with no gas fee, using our own
+wallets as buyer and seller. A real-money Base payment wasn't tested.
+
 ## Endpoints
 
 ```
