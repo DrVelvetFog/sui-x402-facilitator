@@ -34,7 +34,7 @@ and read free; agents pay per call.*
 
 ## Charge for your own API
 
-[`examples/shop.mjs`](examples/shop.mjs) is a paid endpoint in one file, with no
+[`examples/shop.mjs`](examples/shop.mjs) is a small paid API in one file, with no
 packages to install (Node 20+). It uses the hosted facilitator, and payments go
 straight to your address:
 
@@ -42,8 +42,13 @@ straight to your address:
 PAY_TO=0x<your Sui address> node examples/shop.mjs
 ```
 
-That sells `GET /report` for 0.01 USDC on testnet. Put your own work in
-`makeReport()`, and set `NETWORK=sui:mainnet` for real money. It runs your code
+Any Sui wallet shows your address. An Ethereum or Base address won't work.
+
+That sells two things on testnet: `GET /report` for 0.01 USDC, and
+`GET /lookup?domain=example.com`, which takes an input, for 0.02. Put your own in
+`tools`, each with its price and the name of its input, and set
+`NETWORK=sui:mainnet` for real money. Charge at least 0.01 USDC: testnet accepts
+less, but mainnet refuses smaller gas-free payments. The shop runs your code
 before charging, charges once per payment, and handles late or lost answers
 from the facilitator. Before you go live, move its record of sales from memory
 to a database.
@@ -60,11 +65,13 @@ To buy from it on testnet:
 ```sh
 npm install
 node examples/buyer.mjs http://localhost:4500/report
+node examples/buyer.mjs "http://localhost:4500/lookup?domain=example.com"
 ```
 
 The first run creates a test wallet and prints its address. Send it testnet USDC
-from [Circle's faucet](https://faucet.circle.com) and run it again. It needs no
-SUI: the payment is gas-free.
+from [Circle's faucet](https://faucet.circle.com), choosing Sui as the network,
+and run it again after a minute or two. It needs no SUI: the payment is gas-free.
+It won't pay more than 0.02 USDC unless you raise `MAX_AMOUNT`.
 
 ## Endpoints
 

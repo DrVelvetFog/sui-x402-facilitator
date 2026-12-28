@@ -29,7 +29,7 @@ let last: any;
 let down = false;
 const facilitator = http.createServer(async (req, res) => {
   const say = (o: unknown) => res.end(JSON.stringify(o));
-  if (req.url === "/supported") return say({ kinds: [{ scheme: "exact", network: NET, extra: { usdc: USDC } }] });
+  if (req.url === "/supported") return say({ kinds: [{ scheme: "exact", network: NET, extra: { usdc: USDC, decimals: 6 } }] });
   let raw = "";
   for await (const c of req) raw += c;
   last = JSON.parse(raw);
@@ -56,12 +56,12 @@ await new Promise<void>((resolve, reject) => {
   shop.once("exit", (code) => reject(new Error(`the shop stopped: ${code}`)));
 });
 
-async function buy(id?: string, header?: string, buyerId?: unknown, signal?: AbortSignal) {
+async function buy(id?: string, header?: string, buyerId?: unknown, signal?: AbortSignal, path = "/report") {
   const extensions = buyerId === undefined ? {} : { extensions: { "payment-identifier": { info: { required: false, id: buyerId } } } };
   const h = header ?? (id && encode({ x402Version: 2, payload: { transaction: id, signature: "s" }, ...extensions }));
-  const r = await fetch(`http://localhost:${PORT}/report`, { signal, headers: h ? { "PAYMENT-SIGNATURE": h } : {} });
+  const r = await fetch(`http://localhost:${PORT}${path}`, { signal, headers: h ? { "PAYMENT-SIGNATURE": h } : {} });
   const body: any = await r.json();
-  return { status: r.status, got: "report" in body, body, terms: decode(r.headers.get("payment-required")), receipt: decode(r.headers.get("payment-response")) };
+  return { status: r.status, got: "madeAt" in body, body, terms: decode(r.headers.get("payment-required")), receipt: decode(r.headers.get("payment-response")) };
 }
 const buyAs = (buyerId: unknown, id: string, signal?: AbortSignal) => buy(id, undefined, buyerId, signal);
 const count = (call: string) => calls.filter((c) => c === call).length;
@@ -146,6 +146,39 @@ try {
   const flop = await buyAs("pay_retry_1234567", "flop");
   const retry = await buyAs("pay_retry_1234567", "retry");
   check("payment failed: the ID can be used for the next try", flop.status === 402 && retry.got, { flop, retry });
+
+  // A tool with an input and its own price.
+  const LOOKUP = "/lookup?domain=example.com", LINK = "/lookup?domain=" + encodeURIComponent("https://example.com/?a=1&b=2");
+  const lookup = (path: string, id?: string, buyerId?: string) => buy(id, undefined, buyerId, undefined, path);
+  const quote = await lookup(LOOKUP);
+  check("tool with an input: 402 with its own price and full URL", quote.status === 402 && quote.terms.accepts[0].amount === "20000" && quote.terms.resource.url === `http://localhost:${PORT}${LOOKUP}`, quote.terms);
+  script.look = [ok("look")];
+  const look = await lookup(LOOKUP, "look", "pay_lookup_123456");
+  check("paid: the tool gets the input, its price is enforced", look.status === 200 && look.body.domain === "example.com" && last.paymentRequirements.amount === "20000", look);
+  script.link = [ok("link")];
+  const link = await lookup(LINK, "link");
+  check("an encoded URL arrives whole", link.body.domain === "https://example.com/?a=1&b=2", link);
+  const swaps = await Promise.all([lookup("/lookup?domain=other.com", "look", "pay_lookup_123456"), lookup("/report", "look", "pay_lookup_123456"), lookup(LOOKUP, "good")]);
+  check("a payment buys one request: another input or tool gets 409", swaps.every((s) => s.status === 409 && !s.got), swaps);
+  const lookBack = await lookup(LOOKUP, "look", "pay_lookup_123456");
+  check("resent for the same input: the same answer, charged once", lookBack.body.madeAt === look.body.madeAt && count("/settle look") === 1, lookBack);
+  script.split = [ok("split")];
+  const split = await Promise.all([lookup("/lookup?domain=a.com", "split"), lookup("/lookup?domain=b.com", "split")]);
+  check("one payment, two inputs at once: one answer, charged once", split.filter((s) => s.got).length === 1 && count("/settle split") === 1, split);
+  const wrong = await Promise.all(["/lookup", "/lookup?domain=", "/lookup?domain=a&x=1", "/lookup?domain=a&domain=b", "/report?x=1"].map((p) => lookup(p, "wrong")));
+  check("missing or extra input: 400, not checked or charged", wrong.every((w) => w.status === 400) && !calls.some((c) => c.endsWith(" wrong")), wrong);
+
+  // What a seller sees when starting it wrong.
+  const start = (env: Record<string, string>) => new Promise<string>((resolve) => {
+    const p = spawn(process.execPath, ["examples/shop.mjs"], { env: { PATH: process.env.PATH, PAY_TO, PORT: "0", FACILITATOR_URL: facilitatorUrl, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let said = "";
+    p.stderr.on("data", (d) => { said += d; });
+    p.stdout.once("data", () => p.kill());
+    p.once("close", () => resolve(said));
+  });
+  const [cheap, fair, base] = await Promise.all([start({ AMOUNT: "9999" }), start({}), start({ PAY_TO: `0x${"1".repeat(40)}` })]);
+  check("a price under 0.01 USDC: a warning, and none at 0.01", /\/report costs less than 0\.01/.test(cheap) && !/costs less/.test(fair), { cheap, fair });
+  check("an Ethereum or Base address: refused in plain words", /Sui address/.test(base) && !/ at /.test(base), base);
 
   down = true;
   const off = await buy("off");

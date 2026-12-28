@@ -2,10 +2,12 @@
  * Buys from an x402 endpoint on Sui, such as shop.mjs. Testnet only.
  *
  *   node examples/buyer.mjs http://localhost:4500/report
+ *   node examples/buyer.mjs "http://localhost:4500/lookup?domain=example.com"
  *
  * The first run creates a test wallet and prints its address; send it testnet
  * USDC from https://faucet.circle.com. It needs no SUI: the payment is gas-free.
- * The key is kept in .secrets/buyer.key, or KEY_FILE.
+ * The key is kept in .secrets/buyer.key, or KEY_FILE. It won't pay more than
+ * MAX_AMOUNT, in the coin's smallest unit: 20000 by default, which is 0.02 USDC.
  */
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
@@ -15,6 +17,7 @@ import { Ed25519Keypair } from "@mysten/sui/keypairs/ed25519";
 import { Transaction } from "@mysten/sui/transactions";
 import { toBase64 } from "@mysten/sui/utils";
 
+const stop = (why) => { console.error(why); process.exit(1); };
 const keyFile = process.env.KEY_FILE ?? ".secrets/buyer.key";
 if (!fs.existsSync(keyFile)) {
   const wallet = new Ed25519Keypair();
@@ -26,20 +29,24 @@ if (!fs.existsSync(keyFile)) {
 const buyer = Ed25519Keypair.fromSecretKey(fs.readFileSync(keyFile, "utf8").trim());
 
 const url = process.argv[2] ?? "http://localhost:4500/report";
-const MAX_AMOUNT = 10_000n; // never pay more than this, whatever the shop asks: 0.01 USDC
+const MAX_AMOUNT = BigInt(process.env.MAX_AMOUNT ?? 20_000); // never pay more than this, whatever the shop asks
 const decode = (header) => JSON.parse(Buffer.from(header, "base64").toString("utf8"));
 
 // 1. Ask, and read the price.
 const first = await fetch(url);
-if (first.status !== 402) throw new Error(`expected 402, got ${first.status}`);
+if (first.status !== 402) stop(`Expected a price (402), got ${first.status}: ${await first.text()}`);
 const { accepts, resource, extensions } = decode(first.headers.get("payment-required"));
 const offer = accepts.find((a) => a.scheme === "exact" && a.network === "sui:testnet");
-if (!offer) throw new Error("the shop doesn't take exact payments on sui:testnet");
-if (BigInt(offer.amount) > MAX_AMOUNT) throw new Error(`the price ${offer.amount} is over the limit ${MAX_AMOUNT}`);
+if (!offer) stop("The shop doesn't take exact payments on sui:testnet.");
+if (BigInt(offer.amount) > MAX_AMOUNT) stop(`The price, ${offer.amount}, is over your limit of ${MAX_AMOUNT}. To allow it, set MAX_AMOUNT=${offer.amount}.`);
 console.log(`price: ${offer.amount} of ${offer.asset}`);
 
 // 2. Build and sign a transfer of exactly that amount. Nothing is sent to the chain here.
 const client = new SuiGrpcClient({ network: "testnet", baseUrl: "https://fullnode.testnet.sui.io:443" });
+const { balance } = await client.core.getBalance({ owner: buyer.toSuiAddress(), coinType: offer.asset });
+if (BigInt(balance.balance) < BigInt(offer.amount)) {
+  stop(`${buyer.toSuiAddress()} holds ${balance.balance} and needs ${offer.amount}.\nGet testnet USDC from https://faucet.circle.com. If you just did, wait a minute or two and run this again.`);
+}
 const [{ systemState }, { chainIdentifier }] = await Promise.all([
   client.core.getCurrentSystemState(),
   client.core.getChainIdentifier(),
