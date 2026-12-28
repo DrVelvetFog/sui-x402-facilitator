@@ -27,8 +27,15 @@ const buckets = new Map<string, { min: number; n: number }>();
 // rotating spoofed values. With no proxy in front the whole header is
 // attacker-controlled, so it is read only on Render (which sets RENDER) or when
 // TRUST_PROXY=1 says there is one; otherwise the socket address is used.
-const TRUST_PROXY = process.env.TRUST_PROXY === "1" || process.env.RENDER === "true";
+//
+// Render itself puts Cloudflare and an internal proxy in front of us, so there
+// the last hop can be one that many callers share. Cloudflare sets the caller's
+// address in CF-Connecting-IP, so on Render that wins.
+const ON_RENDER = process.env.RENDER === "true";
+const TRUST_PROXY = process.env.TRUST_PROXY === "1" || ON_RENDER;
 function clientIp(req: http.IncomingMessage): string {
+  const cf = ON_RENDER ? req.headers["cf-connecting-ip"] : undefined;
+  if (typeof cf === "string" && cf.length) return cf;
   const xff = TRUST_PROXY ? req.headers["x-forwarded-for"] : undefined;
   if (typeof xff === "string" && xff.length) {
     const hops = xff.split(",").map((s) => s.trim()).filter(Boolean);

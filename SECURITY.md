@@ -86,9 +86,11 @@ ordinary verify/settle stay key-free.
 
 ## Abuse hardening
 
-- Per-IP rate limit on all endpoints. Behind a proxy (Render, or
-  `TRUST_PROXY=1`) it is keyed on the **last `x-forwarded-for` hop**, the one the
-  proxy appended; otherwise the header is ignored and the socket address is used.
+- Per-IP rate limit on all endpoints. On Render it is keyed on
+  `cf-connecting-ip`, which Cloudflare sets to the caller's address. Behind
+  another proxy (`TRUST_PROXY=1`), or if that header is missing, it is keyed on
+  the **last `x-forwarded-for` hop**, the one the proxy appended. With no proxy
+  both headers are ignored and the socket address is used.
 - Request body cap (256 KB) and a per-payload transaction-bytes cap (120 KB).
 - Bounded caches (rate-limit buckets, sponsor counters, and the settle
   idempotency cache keyed on the 32-byte digest) evict oldest rather than
