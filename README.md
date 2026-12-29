@@ -193,12 +193,15 @@ both USDC and USDSUI ([PROOF.md](PROOF.md)):
   a plain transfer of [certain stablecoins](https://docs.sui.io/develop/transaction-payment/gasless-stablecoin-transfers)
   of at least 0.01, so no sponsor or gas station is involved.
 - **Pay in one coin, get paid in another.** The payer's transaction can swap SUI
-  for the shop's coin and pay it, in one step. `/verify` looks only at the
-  result: `payTo` must receive exactly `amount` of `asset`.
+  for the shop's coin and pay it, in one step. The swap must use a contract
+  function listed in `swapCalls` in [`src/config.ts`](src/config.ts), which
+  today means Cetus.
 - **An ordinary transfer**, with the payer covering gas in SUI.
 
 The payer's client builds the transaction in each case; the facilitator only
-checks it and relays it.
+checks it and relays it. A payment may split, merge and transfer coins, and call
+Sui's own coin functions and the listed swap functions. Any other step is refused
+with `invalid_payload`.
 
 **Note on `sui:testnet`:** the spec defines `sui:mainnet` but no testnet id;
 `sui:testnet` (CAIP-2 style) is our proposal pending a canonical answer from
@@ -207,7 +210,8 @@ the x402 foundation.
 ## How verification works
 
 1. Structure: v2 envelope, `exact` scheme, supported network, and the payload's
-   `accepted` terms match the `paymentRequirements` being enforced.
+   `accepted` terms match the `paymentRequirements` being enforced. The
+   transaction contains only the steps allowed under [Ways to pay](#ways-to-pay).
 2. Signature: it must be the sender's (= reported `payer`), over exactly these
    bytes. Sponsored transactions are refused.
 3. Nonce: if the requirements carry `extra.nonce`, the transaction must too.
@@ -269,8 +273,9 @@ settles of one payment credit the recipient exactly once (single broadcast).
 
 These run offline, against stand-in nodes: `tsx scripts/replay-check.ts` (one
 payment can't succeed twice, including after a restart), `routes-check.ts`,
-`rpc-timeout-check.ts`, `settle-pending-check.ts` and `shop-check.ts` (the example
-shop delivers once per payment).
+`rpc-timeout-check.ts`, `settle-pending-check.ts`, `payer-funds-check.ts` (a
+payment can only use the payer's own coins) and `shop-check.ts` (the example shop
+delivers once per payment).
 
 `tsx scripts/spent-coin-check.ts` checks on testnet that `/verify` refuses a
 payment whose coins were spent by another transaction.
