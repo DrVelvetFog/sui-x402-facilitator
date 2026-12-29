@@ -11,8 +11,9 @@ The payment payload carries the **payer's complete signed transaction**. The
 facilitator can only (a) simulate it (`verify`) or (b) broadcast the exact bytes
 (`settle`). It never holds key material for payments and cannot redirect funds —
 the payer signed the precise bytes we relay, and value is asserted from the
-transaction's **net balance change to `payTo`** (execution truth), not from
-parsing transaction structure. This eliminates the worst risk class (a
+transaction's **net balance change to `payTo`** (execution truth). A payment may
+only move the payer's own coins, through Sui's coin functions or a swap function
+listed in `config.ts`, so `payTo` can't be paid with somebody else's money. This eliminates the worst risk class (a
 facilitator that can steal funds).
 
 ## verify vs. settle — the integrator contract

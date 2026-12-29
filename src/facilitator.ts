@@ -114,9 +114,32 @@ function checkExpiration(data: any, sender: string): { minEpoch: bigint; maxEpoc
   return { minEpoch, maxEpoch };
 }
 
+/** Sui's own functions that only move coins the caller already holds. */
+const SUI_FRAMEWORK = normalizeSuiAddress("0x2");
+const COIN_MODULES = new Set(["coin", "balance", "pay"]);
+
+/**
+ * The money must come from the payer. The credit to payTo alone doesn't show
+ * that: a contract can hold money owed to payTo and let anyone release it. So
+ * a payment may only move the payer's coins, or call a listed swap function.
+ */
+function checkCommands(data: any, net: NetworkConfig, payer: string): void {
+  for (const command of data.commands ?? []) {
+    const call = command.MoveCall;
+    if (!call) {
+      if (["SplitCoins", "MergeCoins", "TransferObjects", "MakeMoveVec"].includes(command.$kind)) continue;
+      throw new Invalid(ERR.invalidPayload, payer, `a payment can't contain ${command.$kind}`);
+    }
+    const pkg = normalizeSuiAddress(call.package);
+    if (pkg === SUI_FRAMEWORK && (COIN_MODULES.has(call.module) || (call.module === "transfer" && call.function === "public_transfer"))) continue;
+    if (net.swapCalls.includes(`${pkg}::${call.module}::${call.function}`)) continue;
+    throw new Invalid(ERR.invalidPayload, payer, `a payment can't call ${pkg}::${call.module}::${call.function}`);
+  }
+}
+
 /**
  * Full verification per the scheme spec (#3081 rebase), steps in spec order:
- * envelope → decode → sender → signature → nonce → expiration → not already
+ * envelope → decode → sender → allowed commands → signature → nonce → expiration → not already
  * executed → dry-run unchanged → effects credit payTo with EXACTLY `amount` →
  * (verify only) every coin it uses is still unspent.
  * Returns the payer and the epoch window for settle's recheck.
@@ -141,6 +164,8 @@ async function verifyCore(body: VerifySettleRequest, opts: { skipExecutedCheck?:
   if (gasOwner && normalizeSuiAddress(gasOwner) !== payer) {
     throw new Invalid(ERR.invalidPayload, payer, "sponsored transactions are not supported");
   }
+
+  checkCommands(data, net, payer);
 
   // Step 2: the signature must be the payer's, over exactly these bytes.
   try {
