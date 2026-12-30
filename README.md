@@ -101,6 +101,8 @@ import { Hono } from "hono";
 
 const base = new HTTPFacilitatorClient({ url: "https://facilitator.payai.network" }); // or your own
 const sui = new HTTPFacilitatorClient({ url: "https://sui-facilitator.onrender.com" }); // Sui
+// Sui: say what it supports here, so your shop still starts if it can't be reached.
+sui.getSupported = async () => ({ kinds: [{ x402Version: 2, scheme: "exact", network: "sui:testnet" }], extensions: [], signers: {} });
 
 const server = new x402ResourceServer([base, sui])
   .register("eip155:84532", new ExactEvmScheme())
@@ -127,8 +129,11 @@ BASE_PAY_TO=0x<your Base address> SUI_PAY_TO=0x<your Sui address> node shop.mjs
 
 To test the Sui side, run this repo's [`examples/buyer.mjs`](examples/buyer.mjs)
 against `http://localhost:4500/report`, as described above. For real money, use
-`sui:mainnet`, and your own Base network and facilitator.
+`sui:mainnet` in all three places, and your own Base network and facilitator.
 
+- **Keep the `getSupported` line.** By default, if a facilitator can't be reached
+  when your shop starts, the x402 package stops the whole shop, Base sales
+  included. With that line, only Sui payments fail until this one is back.
 - **Charge at least $0.01 on Sui.** Below that, mainnet buyers need SUI for gas.
 - **Lost answers aren't saved.** A buyer who pays and loses the connection can't
   collect the answer by resending the payment. `examples/shop.mjs` handles that;
@@ -154,10 +159,6 @@ BASE_PAY_TO=0x<your Base address> SUI_PAY_TO=0x<your Sui address> npm start
 Adding it to a shop you already run takes the two Sui packages and the marked
 lines. Your routes and your Base facilitator stay as they are. The notes above
 apply here too.
-
-Keep the `getSupported` line. By default, if a facilitator can't be reached when
-your shop starts, the x402 package stops the whole shop, Base sales included. With
-that line, only Sui payments fail until this one is back.
 
 Tested on 2026-12-30 with Express 5.3.0: one purchase on Sui testnet through the
 hosted service, gas-free, and two on Base Sepolia, one of them with the Sui service
