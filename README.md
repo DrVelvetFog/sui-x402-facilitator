@@ -140,6 +140,29 @@ Tested on 2026-12-28: one shop sold on both Base Sepolia and Sui testnet. On Sui
 mainnet, a real 0.01 USDC purchase went through with no gas fee, using our own
 wallets as buyer and seller. A real-money Base payment wasn't tested.
 
+### With Express
+
+[`examples/express/shop.mjs`](examples/express/shop.mjs) is the same shop on
+Express 5, with the Sui lines marked. From this repo:
+
+```sh
+cd examples/express
+npm install
+BASE_PAY_TO=0x<your Base address> SUI_PAY_TO=0x<your Sui address> npm start
+```
+
+Adding it to a shop you already run takes the two Sui packages and the marked
+lines. Your routes and your Base facilitator stay as they are. The notes above
+apply here too.
+
+Keep the `getSupported` line. By default, if a facilitator can't be reached when
+your shop starts, the x402 package stops the whole shop, Base sales included. With
+that line, only Sui payments fail until this one is back.
+
+Tested on 2026-12-30 with Express 5.3.0: one purchase on Sui testnet through the
+hosted service, gas-free, and two on Base Sepolia, one of them with the Sui service
+unreachable. Not tested with real money.
+
 ## Endpoints
 
 ```
