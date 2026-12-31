@@ -143,7 +143,7 @@ against `http://localhost:4500/report`, as described above. For real money, use
 
 Tested on 2026-12-28: one shop sold on both Base Sepolia and Sui testnet. On Sui
 mainnet, a real 0.01 USDC purchase went through with no gas fee, using our own
-wallets as buyer and seller. A real-money Base payment wasn't tested.
+wallets as buyer and seller. A real-money Base payment wasn't tested with this shop.
 
 ### With Express
 
@@ -204,6 +204,11 @@ payer's signature.
 |---|---|---|
 | `sui:testnet` | live | `0xa1ec…7e29::usdc::USDC` |
 | `sui:mainnet` | live — first payment settled 2026-06-12 ([PROOF.md](PROOF.md)) | `0xdba3…00e7::usdc::USDC` |
+
+The hosted service settles on Sui only. A test version has also settled one real
+USDC payment each on Base and Solana, between our own wallets
+([PROOF.md](PROOF.md#base-and-solana-a-test-version)). Other shops can't use it, and
+its code isn't public yet.
 
 The facilitator is asset-agnostic: it enforces whatever coin type the
 `PaymentRequirements.asset` names (USDC, SUI, anything `0x2::coin::Coin<T>`).
