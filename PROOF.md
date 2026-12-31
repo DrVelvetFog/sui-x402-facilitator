@@ -42,6 +42,35 @@ All `/verify` → `/settle`; payer and payee are both our own test wallets.
 
 Payer and payee are our own wallets here too.
 
+2026-12-31, an item bought from our live store for $0.01, paid in SUI:
+
+| the payer spent | `payTo` received | digest |
+|---|---|---|
+| 0.0183 SUI, plus 0.0001 SUI for gas | 0.0183 SUI | [`6Uwh8CFmGQKr1f2QCXJL7Qcwn91mdGERuMAcuFAJBJQG`](https://suivision.xyz/txblock/6Uwh8CFmGQKr1f2QCXJL7Qcwn91mdGERuMAcuFAJBJQG) |
+
+Again, both wallets are ours.
+
+## Base and Solana: a test version
+
+**The hosted service settles on Sui only.** On 2026-12-31 we ran a test version
+of the facilitator on our own computer that also settles USDC on Base and
+Solana. It settled one real purchase on each network:
+
+| network | amount | transaction |
+|---|---|---|
+| Base | 0.01 USDC | [`0x3fea1a41…3b9390`](https://basescan.org/tx/0x3fea1a414fa1e6e64fbed6d14f5fc5b3973685faa64ed786d008acc07f3b9390) |
+| Solana | 0.01 USDC | [`EqyYsrEi…B65hePz`](https://explorer.solana.com/tx/EqyYsrEiMwoBXs2TGfkPKA8rE7otc2Kp3NcbAM5eS3UDXjbq49pLbzX967Cv2hBtyQgo6QL8K2snCLUJB65hePz) |
+
+These were our own test purchases: our wallets paid our own addresses, through a
+copy of our store on the same computer. Other shops can't use this version, and
+its code isn't public yet. In our live store, Coinbase's facilitator settles the
+Base and Solana sales.
+
+On Sui the buyer covers any network fee. On Base and Solana the test version pays
+it, from a small wallet of its own. It can't change the amount or the receiver,
+because the buyer signed both. The hosted service has no wallet
+([TERMS.md](TERMS.md)).
+
 ## Production — first testnet payment
 
 **The facilitator is live at https://sui-facilitator.onrender.com**
