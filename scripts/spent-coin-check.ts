@@ -133,6 +133,34 @@ await run(merge);
 const merged = await verify(withB);
 check("payment coin merged away: accepted before, refused after", before.isValid === true && refused(merged), { before, merged });
 
+// SUI in the payer's address balance is no coin: Sui puts a stand-in for it among the gas coins.
+const send = async (balance: bigint, to: string, gasFrom: Coin) => {
+  const tx = start(gasFrom);
+  tx.moveCall({ target: "0x2::balance::send_funds", typeArguments: [SUI], arguments: [tx.balance({ type: SUI, balance }), tx.pure.address(to)] });
+  await run(tx);
+};
+await send(8_000_000n, me, (await coins())[0]);
+const [first, second] = await coins();
+const plain = await payment(first, second);
+const fromBalance = new Transaction();
+fromBalance.setSender(me);
+fromBalance.setExpiration(Transaction.from(plain.paymentPayload.payload.transaction).getData().expiration as any);
+fromBalance.setGasBudget(5_000_000n);
+const [bit] = fromBalance.splitCoins(fromBalance.gas, [1000n]);
+fromBalance.transferObjects([bit], payTo);
+const bytes = await fromBalance.build({ client });
+const standIns = Transaction.from(bytes).getData().gasData.payment!.filter((p) => String(p.version) === "0").length;
+plain.paymentPayload.payload = { transaction: toBase64(bytes), signature: (await payer.signTransaction(bytes)).signature };
+const held = await verify(plain);
+check("fee and price out of the address balance: accepted", standIns === 1 && held.isValid === true, { standIns, held });
+const { balance } = await client.getBalance({ owner: me, coinType: SUI });
+const drain = start((await coins())[0]);
+const [out] = drain.moveCall({ target: "0x2::coin::redeem_funds", typeArguments: [SUI], arguments: [drain.withdrawal({ amount: BigInt(balance.addressBalance), type: SUI })] });
+drain.transferObjects([out], me);
+await run(drain);
+const drained = await verify(plain);
+check("address balance emptied since: refused", refused(drained), drained);
+
 // Leave the wallet as it was: one coin.
 const [big, ...rest] = await coins();
 const tidy = start(big);
