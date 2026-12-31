@@ -16,7 +16,7 @@
  */
 import { TransactionDataBuilder } from "@mysten/sui/transactions";
 import { verifyTransactionSignature } from "@mysten/sui/verify";
-import { fromBase64, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
+import { fromBase58, fromBase64, normalizeStructTag, normalizeSuiAddress } from "@mysten/sui/utils";
 import { NETWORKS, networkById, type NetworkConfig } from "./config.js";
 import { FailoverRpc, NodeRejected } from "./rpc.js";
 import { ERR, type PaymentRequirements, type SettleResponse, type VerifySettleRequest, type VerifyResponse } from "./x402.js";
@@ -33,6 +33,16 @@ class Invalid extends Error {
     super(detail ?? reason);
   }
 }
+
+/**
+ * Is this "coin" a stand-in for SUI held in the payer's address balance? Sui marks
+ * those with a digest that ends in twenty 0xac bytes. No such object is on chain;
+ * the simulation checks the balance itself, as it is now.
+ */
+const isAddressBalance = (ref: { digest: string }) => {
+  const digest = fromBase58(ref.digest);
+  return digest.length === 32 && digest.subarray(12).every((b) => b === 0xac);
+};
 
 /** Sum of balance changes credited to `payTo` in `asset` (atomic units). */
 function receivedBy(balanceChanges: any[], payTo: string, asset: string): bigint | null {
@@ -246,7 +256,7 @@ async function verifyCore(body: VerifySettleRequest, opts: { skipExecutedCheck?:
       const ref = input?.Object?.ImmOrOwnedObject ?? input?.Object?.Receiving;
       if (ref) signed.push(ref);
     }
-    const spent = await client.findSpent(signed);
+    const spent = await client.findSpent(signed.filter((ref) => !isAddressBalance(ref)));
     if (spent) throw new Invalid(ERR.simulationFailed, payer, `coin ${spent} was already spent`);
   }
   return { payer, received, net, txBytes, signature, req, minEpoch, maxEpoch };
